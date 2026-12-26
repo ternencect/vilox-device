@@ -98,7 +98,7 @@ func (s *Session) Observe(ctx context.Context, projection contracts.ObservationP
 		return providers.RawObservation{}, err
 	}
 	defer s.mu.Unlock()
-	return s.platform.Observe(ctx, s.target, projection, providers.CaptureOptions{Keyboard: true, FollowForeground: s.target.Platform == "ios"})
+	return providers.ObserveStable(ctx, s.platform, s.target, projection, providers.CaptureOptions{Keyboard: true, FollowForeground: s.target.Platform == "ios"})
 }
 
 func (s *Session) Act(ctx context.Context, request ActRequest) (ActResult, error) {

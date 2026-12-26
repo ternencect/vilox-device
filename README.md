@@ -4,7 +4,7 @@ Single-host Android, iOS and HarmonyOS automation for Go programs and local stdi
 
 ## Install a published build
 
-The first release targets Apple silicon macOS. Installation requires Python 3, OpenSSL 3, curl, tar and shasum. The installer verifies the signed release and selects its immutable directory.
+The distribution targets Apple silicon macOS. Installation requires Python 3, OpenSSL 3, curl, tar and shasum. The installer verifies the signed release and selects its immutable directory.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/vilox-io/vilox-device/main/cmd/vilox-device/install.sh | sh
@@ -27,7 +27,7 @@ Use tool `vilox_device` with the following arguments in the same stdio session. 
 {"action":"release","deviceId":"DEVICE_ID"}
 ```
 
-Tool `vilox_app` supports list, install (absolute path), launch, stop and uninstall (appId) on a prepared device. Launch accepts optional `arguments` (a string map) and `abilityName`. For a directed swipe supply `input.x`, `input.y` and `input.to` as an object with numeric x and y. If a runner exits, release its session and prepare again before observing the device. Releasing a session or ending the client closes its resources. Input failures may carry an unknown effect. Inspect the current screen before deciding how to proceed.
+Tool `vilox_app` supports list, install (absolute path), launch, stop and uninstall (appId) on a prepared device. Launch accepts optional `arguments` (a string map) and `abilityName`. The native iOS executor supports Enter and Backspace for key actions. Home and Back depend on the platform. For a directed swipe supply `input.x`, `input.y` and `input.to` as an object with numeric x and y. If a runner exits, release its session and prepare again before observing the device. Releasing a session or ending the client closes its resources. Input failures may carry an unknown effect. Inspect the current screen before deciding how to proceed.
 
 ## Go
 

@@ -2,6 +2,7 @@ package providers
 
 import (
 	"context"
+	"github.com/vilox-io/vilox-device/contracts"
 	"github.com/vilox-io/vilox-device/errs"
 	"time"
 )
@@ -31,5 +32,21 @@ func SettleObservationConflict(ctx context.Context, deadline time.Time, err erro
 		return ctx.Err()
 	case <-time.After(100 * time.Millisecond):
 		return nil
+	}
+}
+
+// ObserveStable is the manual observation boundary shared by Engine and MCP.
+// Only the existing foreground transition conflicts may discard a frame.
+// Timed assertions retain their own deadline and input is never repeated.
+func ObserveStable(ctx context.Context, provider Provider, device contracts.Device, projection contracts.ObservationProjection, options CaptureOptions) (RawObservation, error) {
+	deadline := time.Now().Add(ObserveSettleWindow)
+	for {
+		native, err := provider.Observe(ctx, device, projection, options)
+		if err == nil {
+			return native, nil
+		}
+		if err = SettleObservationConflict(ctx, deadline, err); err != nil {
+			return RawObservation{}, err
+		}
 	}
 }
