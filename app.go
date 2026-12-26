@@ -78,3 +78,25 @@ func LaunchResult(reply contracts.NativeExecutionReply) error {
 	}
 	return nil
 }
+
+// NativeLaunch selects the same launch path for the CLI, host and standalone
+// sessions. An iOS runner tracks the active app used for future UI reads.
+func NativeLaunch(target contracts.Device, request providers.AppRequest) (string, map[string]any) {
+	if request.Action != "launch" {
+		return "", nil
+	}
+	params := map[string]any{"app": request.AppID}
+	if len(request.Arguments) > 0 {
+		params["arguments"] = request.Arguments
+	}
+	if request.Ability != "" {
+		params["abilityName"] = request.Ability
+	}
+	if len(params) > 1 {
+		return "launch", params
+	}
+	if target.Platform == "ios" && target.SessionID != "" {
+		return "activate", params
+	}
+	return "", nil
+}

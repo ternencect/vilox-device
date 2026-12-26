@@ -1,0 +1,127 @@
+name: Release
+
+# Manual release candidate only. There are no push or pull_request triggers,
+# so the self-hosted runner can never execute unverified pull request code.
+# The workflow produces unsigned archives for local signing and device
+# acceptance; it never creates a GitHub release and never reads secrets.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Manual dispatch may still target another branch; the candidate must come
+    # from the default branch.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    # Apple silicon Mac with the toolchains the hosted image cannot provide:
+    # DevEco Studio (Hvigor plus bundled Node) and the OpenHarmony SDK for the
+    # Harmony HAPs, Android SDK plus a Gradle executable for the Android
+    # executor and the pinned scrcpy server, Xcode for the iOS test products,
+    # and JDK, Go and Python 3 on PATH.
+    runs-on: [self-hosted, macOS, ARM64, vilox-release]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          # The release runner keeps the ignored .toolchains directory
+          # (Gradle, OpenHarmony SDK) across runs.
+          clean: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          # The runner is persistent; archiving its machine-wide Go build
+          # cache can stall the job after the candidate itself succeeded.
+          cache: false
+      - name: Verify release prerequisites
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          test -d "$ANDROID_HOME/platform-tools"
+          ls "$ANDROID_HOME"/build-tools/*/aapt >/dev/null
+          GRADLE="${GRADLE:-$PWD/.toolchains/gradle-8.13/bin/gradle}"
+          test -x "$GRADLE"
+          echo "GRADLE=$GRADLE" >> "$GITHUB_ENV"
+          test -x /Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw
+          xcodebuild -version
+          java -version 2>&1
+          python3 --version
+          go version
+          python3 - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path('packaging').resolve()))
+          import runtime
+          try:
+              sdk_root, api_dir, source = runtime.resolve_harmony_sdk()
+          except SystemExit as error:
+              print(error, file=sys.stderr)
+              raise SystemExit(1)
+          print('HarmonyOS SDK source:', source)
+          print('HarmonyOS SDK root:', sdk_root)
+          print('HarmonyOS SDK api:', api_dir)
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              print(f'OHOS_BASE_SDK_HOME={sdk_root}', file=env)
+          PY
+      # clean:false preserves .toolchains. Restore tracked files only so the
+      # payload builds from the checked-out commit.
+      - name: Restore tracked build leftovers
+        run: git restore --source=HEAD --staged --worktree -- .
+      - name: Gate
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          python3 contracts/generate.py --check
+          python3 scripts/sync-branding.py --check
+          go mod tidy -diff
+          go mod verify
+          go build ./...
+          go vet ./...
+          go test ./...
+      - name: Build pinned scrcpy server
+        # Fetches the pinned upstream source on first run and rebuilds the
+        # server artifact whose SHA-256 must match third_party/scrcpy/
+        # artifact.json.
+        run: |
+          python3 third_party/scrcpy/build.py \
+            --gradle "$GRADLE" \
+            --android-sdk "$ANDROID_HOME"
+          git diff --exit-code -- third_party/scrcpy/artifact.json
+      - name: Build native runtime payload
+        run: |
+          python3 packaging/runtime.py \
+            --gradle "$GRADLE" \
+            --scrcpy third_party/scrcpy/build/scrcpy-server \
+            --output "$RUNNER_TEMP/vilox-device-runtime"
+      - name: Build unsigned release candidate
+        # No --signing-key: the candidate stays unsigned. An operator signs
+        # SHA256SUMS locally before publishing.
+        run: |
+          python3 packaging/release.py build \
+            --runtime "$RUNNER_TEMP/vilox-device-runtime" \
+            --output "$RUNNER_TEMP/vilox-device-release"
+      - name: Verify unsigned release candidate
+        run: |
+          python3 packaging/release.py verify \
+            --assets "$RUNNER_TEMP/vilox-device-release"
+      - name: Upload release candidate
+        uses: actions/upload-artifact@v6
+        with:
+          name: vilox-device-release-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/vilox-device-release/vilox-device-*-darwin-arm64.tar.gz
+            ${{ runner.temp }}/vilox-device-release/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14

@@ -55,6 +55,7 @@ func (e *AppTerminalError) Error() string { return e.Code }
 
 type AppRequest struct {
 	Action, AppID, Artifact, Ability, Module, URL string
+	Arguments                                     map[string]string
 }
 
 // AppRejected means no mutating tool was invoked. Once dispatch starts, an

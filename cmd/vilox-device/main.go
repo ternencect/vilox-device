@@ -87,12 +87,14 @@ type host struct {
 }
 
 type args struct {
-	DeviceID   string
-	Action     string
-	AppID      string
-	Path       string
-	Projection contracts.ObservationProjection
-	Input      *device.ActRequest
+	AbilityName string
+	Arguments   map[string]string
+	DeviceID    string
+	Action      string
+	AppID       string
+	Path        string
+	Projection  contracts.ObservationProjection
+	Input       *device.ActRequest
 }
 
 func tools() []map[string]any {
@@ -104,6 +106,7 @@ func tools() []map[string]any {
 			"action":      choice("tap", "longPress", "type", "key", "back", "home", "scroll", "swipe"),
 			"expectedApp": str, "selector": map[string]any{"type": "object"}, "direction": choice("up", "down", "left", "right"),
 			"x": number, "y": number, "to": map[string]any{"type": "object", "required": []string{"x", "y"}, "properties": map[string]any{"x": number, "y": number}},
+			"sensitive": map[string]any{"type": "boolean"}, "targetIdentity": map[string]any{"type": "object"},
 			"text": str, "replace": map[string]any{"type": "boolean"}, "key": str,
 		}}
 	return []map[string]any{
@@ -114,6 +117,7 @@ func tools() []map[string]any {
 		{"name": "vilox_app", "description": "Manage apps on a prepared device. Use an absolute path for install and appId for launch, stop or uninstall.", "inputSchema": map[string]any{
 			"type": "object", "required": []string{"action", "deviceId"}, "additionalProperties": false, "properties": map[string]any{
 				"action": choice("list", "install", "uninstall", "launch", "stop"), "deviceId": str, "appId": str, "path": str,
+				"abilityName": str, "arguments": map[string]any{"type": "object", "additionalProperties": str},
 			}}},
 	}
 }
@@ -134,6 +138,9 @@ func (h *host) call(ctx context.Context, name string, arguments map[string]any) 
 		return nil, err
 	}
 	timeout := 30 * time.Second
+	if name == "vilox_app" {
+		timeout = time.Minute
+	}
 	if a.Action == "prepare" || a.Action == "install" {
 		timeout = 5 * time.Minute
 	}
@@ -178,7 +185,13 @@ func (h *host) call(ctx context.Context, name string, arguments map[string]any) 
 		default:
 			return nil, errors.New("UNKNOWN_APP_ACTION")
 		}
-		id, err := session.App(ctx, providers.AppRequest{AppID: a.AppID, Artifact: a.Path, Action: a.Action})
+		if a.Action != "install" && !providers.ValidAppID(a.AppID) {
+			return nil, errors.New("APP_ID_INVALID")
+		}
+		if a.Action != "launch" && (a.AbilityName != "" || len(a.Arguments) > 0) {
+			return nil, errors.New("LAUNCH_ARGUMENTS_UNEXPECTED")
+		}
+		id, err := session.App(ctx, providers.AppRequest{AppID: a.AppID, Artifact: a.Path, Action: a.Action, Ability: a.AbilityName, Arguments: a.Arguments})
 		return map[string]string{"appId": id}, err
 	}
 	switch a.Action {

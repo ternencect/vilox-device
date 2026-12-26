@@ -167,7 +167,7 @@ func TestConnectedNetworkDetailEntryUsesSelectedCellButton(t *testing.T) {
 	cellRole := "cell"
 	child := iosRoleNode("more-info", "button", "更多信息")
 	child.Bounds = []int64{999, 1090, 1077, 1168}
-	cell := iosRoleNode("selected-network", "cell", "bilibili-office-mobile", child)
+	cell := iosRoleNode("selected-network", "cell", "example-office-mobile", child)
 	cell.Selected = &selected
 	child.Role = &buttonRole
 	cell.Role = &cellRole
@@ -187,7 +187,7 @@ func iosWithVisible(node contracts.UINode, visible bool) contracts.UINode {
 }
 
 func TestSettingsRootRecognizesRealWiFiButtonShape(t *testing.T) {
-	wifi := iosRoleNode("wifi-button", "button", "无线局域网、bilibili-office-mobile")
+	wifi := iosRoleNode("wifi-button", "button", "无线局域网、example-office-mobile")
 	wifi.ID = "com.apple.settings.wifi"
 	page := iosObservation(wifi)
 	if !settingsRootVisible(page) {
@@ -201,7 +201,7 @@ func TestSettingsRootRecognizesRealWiFiButtonShape(t *testing.T) {
 func TestConnectedNetworkDetailEntryIgnoresAccessoryVisibilityFact(t *testing.T) {
 	selected := true
 	invisible := false
-	cell := iosRoleNode("selected-network", "cell", "bilibili-office-mobile, 安全网络, 信号强度3格，共3格")
+	cell := iosRoleNode("selected-network", "cell", "example-office-mobile, 安全网络, 信号强度3格，共3格")
 	cell.Selected = &selected
 	button := iosRoleNode("more-info", "button", "更多信息")
 	button.Visible = &invisible
@@ -232,7 +232,7 @@ func TestWiFiRowSelectorUsesStableSettingsIDOnly(t *testing.T) {
 
 func TestConnectedNetworkDetailEntryUsesLabelFallback(t *testing.T) {
 	selected := true
-	cell := iosRoleNode("selected-network", "cell", "bilibili-office-mobile, 安全网络, 信号强度3格，共3格")
+	cell := iosRoleNode("selected-network", "cell", "example-office-mobile, 安全网络, 信号强度3格，共3格")
 	cell.Selected = &selected
 	button := iosRoleNode("more-info", "button", "")
 	label := "更多信息"
@@ -446,7 +446,7 @@ func TestSettingsActParamsAreValidNativeActRequest(t *testing.T) {
 		t.Fatalf("settings scroll request invalid: %v", err)
 	}
 	selected := true
-	cell := iosRoleNode("selected-network", "cell", "bilibili-office-mobile")
+	cell := iosRoleNode("selected-network", "cell", "example-office-mobile")
 	cell.Selected = &selected
 	moreInfo := iosRoleNode("more-info", "button", "更多信息")
 	moreInfo.Bounds = []int64{999, 1090, 1077, 1168}

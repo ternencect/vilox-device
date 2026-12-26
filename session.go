@@ -121,11 +121,11 @@ func (s *Session) App(ctx context.Context, req providers.AppRequest) (string, er
 		return "", err
 	}
 	defer s.mu.Unlock()
-	if req.Action == "launch" && s.target.Platform == "ios" {
+	if operation, params := NativeLaunch(s.target, req); operation != "" {
 		if err := providers.ValidateAppRequest(req); err != nil {
 			return "", err
 		}
-		reply, err := LaunchNative(ctx, s.platform, s.target, "activate", s.nextSequence(), map[string]any{"app": req.AppID})
+		reply, err := LaunchNative(ctx, s.platform, s.target, operation, s.nextSequence(), params)
 		if err != nil {
 			return "", err
 		}
