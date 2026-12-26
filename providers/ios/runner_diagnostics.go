@@ -128,6 +128,12 @@ func (p *Provider) startRunner(r contracts.PreparationRecord, args []string) err
 		if waitErr == nil {
 			code := 0
 			receipt.ExitCode = &code
+		} else if errors.Is(waitErr, exec.ErrWaitDelay) {
+			// The host process exited zero; only the drain of its inherited
+			// output pipes exceeded WaitDelay, so the tails are partial.
+			code := 0
+			receipt.ExitCode = &code
+			receipt.Error = waitErr.Error()
 		} else {
 			receipt.Error = waitErr.Error()
 			var exit *exec.ExitError

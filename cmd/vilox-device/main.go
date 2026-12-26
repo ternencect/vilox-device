@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"syscall"
@@ -46,7 +45,7 @@ func run(ctx context.Context) error {
 	case "version":
 		return json.NewEncoder(os.Stdout).Encode(map[string]string{"version": mcp.Version, "protocol": contracts.NativeProtocolVersion})
 	case "doctor":
-		return doctor(payload)
+		return doctor(payload, payloadVersion(binary))
 	case "update":
 		return update(ctx)
 	case "mcp":
@@ -59,26 +58,6 @@ func run(ctx context.Context) error {
 	default:
 		return errors.New("UNKNOWN_COMMAND")
 	}
-}
-
-func doctor(payload string) error {
-	report := map[string]any{"version": mcp.Version}
-	for _, tool := range []string{"adb", "hdc", "xcrun", "xcodebuild", "java"} {
-		path, err := providers.InstalledToolE(tool)
-		if err == nil {
-			_, err = exec.LookPath(path)
-		}
-		report[tool] = err == nil
-	}
-	for _, file := range []string{"native/vilox-device.apk", "native/harmony/entry-default-unsigned.hap", "native/harmony/entry-ohosTest-unsigned.hap", "native/ios-simulator/vilox-simulator.xctestrun", "native/ios-physical/vilox-physical.xctestrun", "templates/ios/brand-runner.py"} {
-		info, err := os.Stat(filepath.Join(payload, file))
-		report[file] = err == nil && info.Mode().IsRegular()
-	}
-	_, iosErr := providers.LoadIOSSigningConfig()
-	_, harmonyErr := providers.LoadHarmonyExecutorSigningConfig()
-	report["iosSigningConfigured"] = iosErr == nil
-	report["harmonySigningConfigured"] = harmonyErr == nil
-	return json.NewEncoder(os.Stdout).Encode(report)
 }
 
 type host struct {
