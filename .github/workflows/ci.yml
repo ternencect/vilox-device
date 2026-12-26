@@ -7,10 +7,10 @@ permissions:
 
 jobs:
   check:
-    # GitHub hosted Apple Silicon. This job checks the Go module and the
+    # Use the same hosted Intel toolchain as Vilox. This job checks the Go module and the
     # sources only; the native executor payload needs the self-hosted
     # vilox-release runner and is built by the manual Release workflow.
-    runs-on: macos-15
+    runs-on: macos-15-intel
     env:
       GOWORK: "off"
     steps:
