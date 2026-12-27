@@ -31,15 +31,9 @@ type AppCommands interface {
 	RunFile(context.Context, Command, string) ([]byte, error)
 }
 
-// AppFreshness is the optional owning-layer contract a platform provider
-// implements when it can align the installed copy of an App with the exact
-// artifact a run resolved. Unlike ExecuteApp("install"), which always
-// transfers, EnsureAppFresh compares a deterministic build fingerprint of the
-// artifact against the fingerprint installed on the device and skips the
-// transfer only when both agree. A downgrade is still a reinstall: the run's
-// contract is that the device executes this exact artifact, never the newest
-// one the device happens to carry. Freshening never clears application data;
-// only the reinstall reset owns that semantic.
+// AppFreshness prepares an application once per device batch. Package versions
+// are not content identities. Cover-install the declared build and surface any
+// platform refusal. Data clearing belongs to an explicit reinstall reset.
 type AppFreshness interface {
 	EnsureAppFresh(ctx context.Context, d contracts.Device, appID, artifact string, commands AppCommands) error
 }

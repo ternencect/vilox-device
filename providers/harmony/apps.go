@@ -117,15 +117,8 @@ func (p *Provider) ExecuteApp(ctx context.Context, d contracts.Device, r provide
 	return launchResult(raw, err)
 }
 
-// EnsureAppFresh implements providers.AppFreshness for Harmony. The artifact's
-// versionCode is monotonic at build time on this workspace, so versionCode plus
-// the entry module name is a deterministic identity proof: equality means the
-// bundle already installed on the device is the one this run resolved and the
-// transfer is skipped. Any mismatch — including the device carrying a newer
-// build — installs this exact artifact over it, because the run's contract is
-// the artifact the workspace resolved, not the newest build the device happens
-// to carry. Freshening never uninstalls, so the bundle's data survives; only
-// the reinstall reset owns the data-clearing semantic.
+// The same bundle, module and versionCode can identify different builds.
+// A device batch submits the selected HAP once, preserving application data.
 func (p *Provider) EnsureAppFresh(ctx context.Context, d contracts.Device, appID, artifact string, commands providers.AppCommands) error {
 	if err := p.ValidateInstallArtifact(ctx, d, appID, artifact); err != nil {
 		return providers.RejectApp(err)
@@ -138,14 +131,16 @@ func (p *Provider) EnsureAppFresh(ctx context.Context, d contracts.Device, appID
 	if err != nil {
 		return err
 	}
+	grantPermissions := true
 	if present {
 		installed, installedModules, err := p.installedBundleState(ctx, d, appID)
 		if err != nil {
 			return err
 		}
-		if _, ok := installedModules[module]; installed == expected && ok {
-			return nil
-		}
+		// A same-version replacement must not grant permissions that the
+		// user previously denied. Keep the install policy for new versions.
+		_, hasModule := installedModules[module]
+		grantPermissions = installed != expected || !hasModule
 	}
 	// Signing is a host-local operation that never touches the device, so it
 	// runs before the bundle process is stopped: a signing-material failure
@@ -164,12 +159,8 @@ func (p *Provider) EnsureAppFresh(ctx context.Context, d contracts.Device, appID
 	if err := p.terminateApp(ctx, d, appID, commands.Run); err != nil {
 		return err
 	}
-	// hdc install -r performs a cover install that preserves the bundle's data.
-	// Unlike the executor's monotonic versionCode, a workspace artifact can move
-	// backward when the operator rebuilds an older commit; OpenHarmony accepts a
-	// lower versionCode on cover install only when the signer matches, which is
-	// exactly what ValidateInstallArtifact has already admitted.
-	raw, err := commands.Run(ctx, providers.Command{Tool: p.Tool, Args: harmonyInstallArgs(d.DebugTarget, installArtifact), Timeout: 5 * time.Minute})
+	args := harmonyInstallArgsFor(d.DebugTarget, installArtifact, grantPermissions)
+	raw, err := commands.Run(ctx, providers.Command{Tool: p.Tool, Args: args, Timeout: 5 * time.Minute})
 	if err != nil {
 		return err
 	}

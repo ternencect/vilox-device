@@ -4,6 +4,8 @@ Single-host Android, iOS and HarmonyOS automation for Go programs and local stdi
 
 Use this module when a program only needs to list, prepare, observe and act on devices. For the full product with workspaces, TypeScript cases, runs, capture and the Studio UI, install [Vilox](https://github.com/vilox-io/vilox) instead; its Engine embeds the signed Device Runtime published from this repository.
 
+When an execution host supplies an application artifact, `EnsureAppFresh` installs it once per device batch. A rebuild can reuse the same version number. The batch performs a cover install, preserves app data and surfaces installation errors. Explicit reinstall resets are separate.
+
 ## Install a published build
 
 The distribution targets Apple silicon macOS. Installation requires Python 3, OpenSSL 3, curl, tar and shasum. The installer verifies the signed release and selects its immutable directory.
@@ -36,7 +38,7 @@ Tool `vilox_app` supports list, install (absolute path), launch, stop and uninst
 Add the module at the published release tag:
 
 ```sh
-go get github.com/vilox-io/vilox-device@v0.1.4
+go get github.com/vilox-io/vilox-device@v0.1.5
 ```
 
 ```go
