@@ -691,7 +691,7 @@ internal class NativeCapture(private val ui: UiAutomation, private val session: 
     // Read the focused root and touch routing together, once at admission.
     // Matching a package on a background window cannot authorize a contact.
     @Suppress("DEPRECATION")
-    fun checkInputWindow(app: String, windowId: Int, geometry: TouchGeometry?, current: () -> Unit) {
+    fun inputWindows(app: String, windowId: Int, current: () -> Unit): List<CaptureWindow> {
         current()
         if (Build.VERSION.SDK_INT >= 34) ui.clearCache()
         val (live, owner) = readWindows { windows ->
@@ -703,7 +703,7 @@ internal class NativeCapture(private val ui: UiAutomation, private val session: 
         }
         current()
         if (owner != app) throw NativeActAbort("APP_NOT_FOREGROUND")
-        if (geometry != null && !geometry.sameRouting(live)) throw NativeActAbort("TARGET_COVERED")
+        return live
     }
 
     fun checkBoundInput(command: JSONObject, current: () -> Unit) {
@@ -732,7 +732,9 @@ internal class NativeCapture(private val ui: UiAutomation, private val session: 
             val live = temporaryTree(node, source.width, source.height, "input", source.targets.values, descendants = false)
             NativeNodeFacts.checkTarget(old, live.getJSONObject(0), fields)
         }
-        checkInputWindow(source.app, source.windowId, if (pointer) touchGeometry(source) else null, current)
+        val windows = inputWindows(source.app, source.windowId, current)
+        // An observation-bound input can never change its recorded receiver.
+        if (pointer && !touchGeometry(source).sameRouting(windows)) throw NativeActAbort("TARGET_COVERED")
     }
 
     fun validate(command: JSONObject, current: () -> Unit) {
