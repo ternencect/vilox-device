@@ -83,6 +83,7 @@ func tools() []map[string]any {
 	input := map[string]any{"type": "object", "required": []string{"action"}, "additionalProperties": false,
 		"properties": map[string]any{
 			"action":      choice("tap", "longPress", "type", "key", "back", "home", "scroll", "swipe"),
+			"durationMs":  map[string]any{"type": "integer", "minimum": 1, "description": "Long press only. Defaults to 1500 ms. HarmonyOS requires at least 1500 ms."},
 			"expectedApp": str, "selector": map[string]any{"type": "object"}, "direction": choice("up", "down", "left", "right"),
 			"x": number, "y": number, "to": map[string]any{"type": "object", "required": []string{"x", "y"}, "properties": map[string]any{"x": number, "y": number}},
 			"sensitive": map[string]any{"type": "boolean"}, "targetIdentity": map[string]any{"type": "object"},
