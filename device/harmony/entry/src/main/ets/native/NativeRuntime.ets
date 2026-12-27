@@ -70,6 +70,16 @@ export class NativeRuntime {
   }
   status(id: string): NativeExecutionStatus { this.session.requireSession(id); return this.session.status(); }
   stop(id: string): NativeSessionStopResult { return this.session.stop(id); }
+  async close(): Promise<void> {
+    await this.session.drain();
+    await this.closeExecutor();
+  }
+  private async closeExecutor(): Promise<void> {
+    const lease = await this.acquireLane();
+    try {
+      await this.executor.close();
+    } finally { lease.release(); }
+  }
   async open(id: string): Promise<NativeHello> {
     this.session.requireSession(id);
     if (this.opening || this.session.status().state !== 'stopped') {
@@ -80,12 +90,7 @@ export class NativeRuntime {
       // Keep the stopped session until its original SDK observer has
       // qualified; opening cannot repair a dead observer.
       await this.qualifySDK();
-      const lease = await this.acquireLane();
-      try {
-        await this.executor.close();
-      } finally {
-        lease.release();
-      }
+      await this.closeExecutor();
       this.session = new ExecutionSession(util.generateRandomUUID(true));
       this.executor = new NativeExecutor(this.session, this.driver, this.output, this.editor);
       return await this.hello(this.config.deviceId);

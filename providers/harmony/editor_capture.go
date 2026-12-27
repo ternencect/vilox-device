@@ -51,6 +51,7 @@ type editorCaptureService struct {
 	bridge          *uiTestBridge
 	material        string
 	launcher        string
+	runnerPort      int
 }
 type editorCaptureRequest struct {
 	PreparationID string              `json:"preparationId"`

@@ -177,7 +177,7 @@ func (p *Provider) startUiTestBridge(ctx context.Context, r contracts.Preparatio
 	}
 	ready, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := p.closePreviousBridge(ready, service, bridge.port); err != nil {
+	if err := p.closePreviousRunner(ready, service, bridge.port); err != nil {
 		return uiTestBridgeStartFailure("HARMONY_UITEST_BRIDGE_STALE_DAEMON", err)
 	}
 	// The close path embeds our preparation ID. Never shut down a daemon
@@ -216,7 +216,7 @@ func (p *Provider) closeBridge(ctx context.Context, target string, bridge uiTest
 // The extension occupies the single UiTest slot. During replacement the
 // previous preparation is still registered until Bind. Close only its known
 // daemon through the new verified device route, even if the carrier changed.
-func (p *Provider) closePreviousBridge(ctx context.Context, current *editorCaptureService, port int) error {
+func (p *Provider) closePreviousRunner(ctx context.Context, current *editorCaptureService, port int) error {
 	p.editorMu.Lock()
 	var previous *editorCaptureService
 	for _, service := range p.editorServices {
@@ -231,8 +231,17 @@ func (p *Provider) closePreviousBridge(ctx context.Context, current *editorCaptu
 	}
 	previous.mu.Lock()
 	defer previous.mu.Unlock()
-	if previous.closed || previous.bridge == nil {
+	if previous.closed {
 		return nil
+	}
+	if err := p.stopRunner(ctx, previous); err != nil {
+		return err
+	}
+	if previous.bridge == nil {
+		return nil
+	}
+	if port == 0 {
+		port = previous.bridge.port
 	}
 	bridge := uiTestBridge{preparationID: previous.preparationID, port: port}
 	if err := p.closeBridge(ctx, current.route.target, bridge); err != nil {

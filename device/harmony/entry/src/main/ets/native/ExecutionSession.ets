@@ -26,6 +26,7 @@ export class ExecutionSession {
   readonly id: string;
   private active?: ExecutionTask;
   private stopping: boolean = false;
+  private drained?: () => void;
   constructor(id: string) { this.id = id; }
   status(): NativeExecutionStatus {
     const state = this.stopping ? (this.active === undefined ? 'stopped' : 'stopping') :
@@ -36,6 +37,13 @@ export class ExecutionSession {
     this.requireSession(id); this.stopping = true;
     const status = this.status();
     return { sessionId: this.id, state: status.state };
+  }
+  // Runner release closes admission before waiting for the SDK owner.
+  async drain(): Promise<void> {
+    this.stop(this.id);
+    if (this.active !== undefined) {
+      await new Promise<void>((resolve: () => void): void => { this.drained = resolve; });
+    }
   }
   requireSession(id: string): void {
     if (id !== this.id) { throw new ExecutionAdmissionFailure('NATIVE_SESSION_CHANGED'); }
@@ -86,6 +94,10 @@ export class ExecutionSession {
   finish(task: ExecutionTask): void {
     if (task !== this.active) { throw new Error('native task ownership changed'); }
     this.active = undefined;
+    if (this.drained) {
+      this.drained();
+      this.drained = undefined;
+    }
   }
   reply(command: NativeCommand, status: string, code?: string, partial?: boolean): NativeExecutionReply {
     return { requestId: command.requestId, sessionId: command.sessionId, status: status, code: code, partial: partial };

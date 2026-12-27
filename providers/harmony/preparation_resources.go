@@ -58,13 +58,10 @@ func (p *Provider) ReleasePreparation(ctx context.Context, deviceID, preparation
 	service.closed = true
 	stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
+	result := p.stopRunner(stop, service)
 	service.cancel()
-	result := service.server.Shutdown(stop)
-	if result != nil {
-		result = errors.Join(result, service.server.Close())
-	}
-	if service.launcher != "" {
-		result = errors.Join(result, p.Registry.Processes.StopAndWait(stop, service.launcher))
+	if err := service.server.Shutdown(stop); err != nil {
+		result = errors.Join(result, err, service.server.Close())
 	}
 	// The extension must receive its preparation-specific close before the
 	// exact host forward it listens through is removed.
