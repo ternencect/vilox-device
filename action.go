@@ -15,6 +15,7 @@ type Point struct {
 
 type ActRequest struct {
 	ExpectedApp    string
+	DurationMs     *int64
 	Action         string
 	Direction      string
 	Selector       any
@@ -148,6 +149,12 @@ func RecoveredInputError(err error) error {
 // failure detection and a recovery hook. Unknown inputs are never replayed.
 func ExecuteAction(ctx context.Context, provider providers.Provider, device contracts.Device, request ActRequest,
 	nextSequence func() (string, error), recoverFailure func(error) bool, recoverRunner func(error) error) (ActResult, error) {
+	if request.DurationMs != nil {
+		ms := *request.DurationMs
+		if request.Action != "longPress" || ms < 1 || device.Platform == "harmony" && ms < 1500 {
+			return ActResult{}, errors.New("DEVICE_LONG_PRESS_DURATION_INVALID")
+		}
+	}
 	app, err := provider.AppContext(ctx, device)
 	if device.Platform == "ios" {
 		if scoped, ok := provider.(interface {
@@ -190,7 +197,11 @@ func ExecuteAction(ctx context.Context, provider providers.Provider, device cont
 		action["kind"] = "tap"
 	case "longPress":
 		action["kind"] = "longPress"
-		action["durationMs"] = int64(1500)
+		duration := int64(1500)
+		if request.DurationMs != nil {
+			duration = *request.DurationMs
+		}
+		action["durationMs"] = duration
 	case "type":
 		action["kind"] = "type"
 		action["text"] = request.Text

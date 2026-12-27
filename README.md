@@ -29,7 +29,7 @@ Use tool `vilox_device` with the following arguments in the same stdio session. 
 {"action":"release","deviceId":"DEVICE_ID"}
 ```
 
-Tool `vilox_app` supports list, install (absolute path), launch, stop and uninstall (appId) on a prepared device. Launch accepts optional `arguments` (a string map) and `abilityName`. The native iOS executor supports Enter and Backspace for key actions. Home and Back depend on the platform. For a directed swipe supply `input.x`, `input.y` and `input.to` as an object with numeric x and y. If a runner exits, release its session and prepare again before observing the device. Releasing a session or ending the client closes its resources. Input failures may carry an unknown effect. Inspect the current screen before deciding how to proceed.
+Tool `vilox_app` supports list, install (absolute path), launch, stop and uninstall (appId) on a prepared device. Launch accepts optional `arguments` (a string map) and `abilityName`. The native iOS executor supports Enter and Backspace for key actions. Home and Back depend on the platform. For a long press, pass an optional positive integer `input.durationMs`. The default is 1500 ms, which is also the HarmonyOS minimum. For a directed swipe supply `input.x`, `input.y` and `input.to` as an object with numeric x and y. If a runner exits, release its session and prepare again before observing the device. Releasing a session or ending the client closes its resources. Input failures may carry an unknown effect. Inspect the current screen before deciding how to proceed.
 
 ## Go
 
