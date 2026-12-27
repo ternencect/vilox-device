@@ -3,7 +3,7 @@ import systemDateTime from '@ohos.systemDateTime';
 import { NativeActRequest, NativeActResult, NativeActTarget, NativeActTargetInfo, NativeActCandidate,
   NativeActDiffEntry, NativeActTargetIdentity, NativeExecutionReply, Selector, SelectorDescendant, SelectorIdentity,
   UINode } from '../protocol/Generated';
-import { ExecutionSession, ExecutionTask } from './ExecutionSession';
+import { ExecutionSession, ExecutionStopped, ExecutionTask } from './ExecutionSession';
 import { LayoutIdentity, LayoutSnapshot, OcclusionAnalysis, OcclusionCapture, analyzeOcclusion, sameLayoutIdentity } from './NativeLayout';
 import { resolveNativeSelector, NativeSelectorUnavailable } from './NativeSelector';
 import { NativeAPIFailure } from './NativeReadError';
@@ -789,7 +789,7 @@ export class NativeAct {
       result.failure = error instanceof ActFailure ? error.code : error instanceof NativeSelectorUnavailable ? 'TARGET_FACT_UNAVAILABLE' :
         error instanceof NativeAPIFailure ? 'CAPTURE_FAILED' : stage === 'verify' ? 'VERIFY_FAILED' : stage === 'act' ? 'INJECTION_FAILED' : 'INVALID_REQUEST';
       if (task.effectUncertain) { result.failure = 'INJECTION_UNCONFIRMED'; }
-      else if (this.session.status().state === 'stopping') { result.failure = 'CANCELLED'; }
+      else if (error instanceof ExecutionStopped || this.session.status().state === 'stopping') { result.failure = 'CANCELLED'; }
       else if (task.deadline !== undefined && actNow() >= task.deadline) { result.failure = 'TIMEOUT'; }
       // A failed action must remain diagnosable even when the device log is truncated.
       // SDK messages may include the text being entered. Only report known types.

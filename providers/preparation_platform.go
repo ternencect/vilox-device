@@ -105,15 +105,9 @@ func (p *PlatformProvider) ConnectPrepared(ctx context.Context, r contracts.Prep
 	for _, resource := range r.Resources {
 		if resource.Kind == "native_launcher" {
 			exited := p.Registry.Processes.ExitSignal(ProcessKey(r))
-			// The execution session dies with its host launcher on every
-			// platform that supports recovery: xcodebuild exiting ends the
-			// XCTest channel even where a physical Runner process outlives it,
-			// and adbd kills the instrumentation when its host shell dies.
-			// Harmony is excluded because no reprepare path exists for it yet:
-			// binding the exit there would hide a session nothing can rebuild.
-			if device.Platform == "ios" || device.Platform == "android" {
-				launcherExit = exited
-			}
+			// A launcher exit invalidates readiness on every platform,
+			// independently of whether this host can rebuild the runner.
+			launcherExit = exited
 			go func() {
 				select {
 				case <-exited:
@@ -215,9 +209,6 @@ func (p *PlatformProvider) ConnectPrepared(ctx context.Context, r contracts.Prep
 	if proofErr != nil {
 		return PreparationResult{}, &PrepareError{Code: "NATIVE_INPUT_CHANNEL_UNPROVEN", BeforeEffect: true, Cause: proofErr}
 	}
-	if proof.SessionID != hello.Session.SessionID {
-		return PreparationResult{}, errors.New("NATIVE_INPUT_CHANNEL_UNPROVEN")
-	}
 	next.SessionID = hello.Session.SessionID
 	next.PreparationID = r.PreparationID
 	next.Platform = p.Name
@@ -250,7 +241,10 @@ func (p *PlatformProvider) ConnectPrepared(ctx context.Context, r contracts.Prep
 		return PreparationResult{Binding: binding}, ErrNativeExecutionStopped
 	}
 	agent.launcherExit = launcherExit
-	if err = p.Registry.Bind(next, agent); err != nil {
+	if attempt := preparing(ctx, r.DeviceID); attempt != nil {
+		attempt.agent = agent
+		attempt.registry = p.Registry
+	} else if err = p.Registry.bind(ctx, next, agent); err != nil {
 		return PreparationResult{Binding: binding}, err
 	}
 	keep = true

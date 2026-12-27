@@ -4,7 +4,7 @@
   "nativeSchemaHash": "c5957afa79d745e1d21fc023bc2123a93d31cf39e836bae1cd7e3f5964102441",
   "nativeProtocolVersion": "2.0.0",
   "files": {
-    "contracts/generated.go": "4a768af4ea715188334bdad146e13b766088215cf262c0d948b4ac81ce7c1a24",
+    "contracts/generated.go": "867db076808b288d67e21ce73ed50250fd905296f9202c719e2e18e26d74cbc2",
     "contracts/schema.json": "fdf135ff2282329f0898f1984d3f2951709e9cd8f424ba498457f2f94154291c",
     "contracts/generated/native-schema.json": "c5957afa79d745e1d21fc023bc2123a93d31cf39e836bae1cd7e3f5964102441",
     "device/android/app/src/main/java/dev/vilox/mobile/protocol/Generated.kt": "5961392d99b52a6aca81a37959647dc40f711cd62ac3c4ac4a72c9d9f76c4df1",
@@ -13,10 +13,10 @@
     "device/ios/Shared/schema.json": "c5957afa79d745e1d21fc023bc2123a93d31cf39e836bae1cd7e3f5964102441",
     "device/harmony/entry/src/main/ets/protocol/Generated.ets": "d9b62aea78e8d2480f2b4217398f804c407d19a1356efcc193dbba03f6d93a8a",
     "device/harmony/entry/src/main/resources/rawfile/schema.json": "c5957afa79d745e1d21fc023bc2123a93d31cf39e836bae1cd7e3f5964102441",
-    "device/android/app/src/main/java/dev/vilox/mobile/NativeIdentity.kt": "c40fd4717ad6bb07d8bfc04d5c37c701b1dbeccd9a50f6735d8cc5b3b2b7cceb",
-    "device/ios/Shared/NativeIdentity.swift": "ba8631c1d3f78bb479a8d73ea1d10d158caa638a2e2ed0f39736a381e3a12638",
-    "device/harmony/entry/src/main/ets/native/NativeIdentity.ets": "4e4728e888340a0fb6ee9d442b44bdd2cd2f0f2290c5e677940534c27eb1c9e9",
-    "device/android/app/executor-version.properties": "609a01bf97fff676674716825e2d0793238a35f48a21ef947ae9565955ee5750",
-    "contracts/generated/native-source-manifest.json": "17f3c335afd92b468c69c5b9d51d5327ae22f5ecbde606e6fc86e18219856dc0"
+    "device/android/app/src/main/java/dev/vilox/mobile/NativeIdentity.kt": "d28da1f4092f261d06ff3ebc303d383bcb3c13df972363eca04984e7ecc16426",
+    "device/ios/Shared/NativeIdentity.swift": "3aff7f2334fd316605008607dbdf207b71dc8d9f3e0656ba81ef056b074e2854",
+    "device/harmony/entry/src/main/ets/native/NativeIdentity.ets": "951c7fc1654c9f120d30596fffaf36bd462ca01f569ee75fc1e8109e071d82aa",
+    "device/android/app/executor-version.properties": "f877ed18a23eff7b4a49c2538b93d037ace1d120627c932624543879a3956446",
+    "contracts/generated/native-source-manifest.json": "e3ed676528d2b5a4837ba2d15431fb9fb6c7b9fe44424fd5e2211e32619522ac"
   }
 }

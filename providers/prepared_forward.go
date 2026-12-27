@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,8 +70,12 @@ func (p *PlatformProvider) ForwardHarmony(ctx context.Context, deviceID, target 
 		}
 		hostOccupied = hostOccupied || row.First == hostNode
 		port, isTCP := forwardPort(row.First)
-		if isTCP && row.Target == target && row.Second == deviceNode &&
-			p.ownsForward(deviceID, preparedForward{target: target, host: port, device: device}) {
+		existing := preparedForward{target: target, host: port, device: device}
+		if isTCP && row.Target == target && row.Second == deviceNode && p.ownsForward(deviceID, existing) {
+			if attempt := preparing(ctx, deviceID); attempt != nil {
+				attempt.forwarder = p
+				attempt.borrowed = append(attempt.borrowed, existing)
+			}
 			return port, nil
 		}
 	}
@@ -85,6 +90,10 @@ func (p *PlatformProvider) ForwardHarmony(ctx context.Context, deviceID, target 
 		return 0, errors.New("HARMONY_FORWARD_PUBLISH_REFUSED")
 	}
 	p.rememberForward(deviceID, binding)
+	if attempt := preparing(ctx, deviceID); attempt != nil {
+		attempt.forwarder = p
+		attempt.owned = append(attempt.owned, binding)
+	}
 	return host, nil
 }
 
@@ -145,8 +154,45 @@ func (p *PlatformProvider) PublishHarmonyForwards(ctx context.Context, d contrac
 	return nil
 }
 
-// ReleaseHarmonyForwards ends every prepared route this process published. It
-// runs when the provider closes, which is the end of the sessions that own them.
+// Reuse changes ownership only when the new preparation replaces the old
+// one. Failed qualification therefore cannot remove a borrowed connection.
+func (p *preparationAttempt) adoptForwards(old *Agent) {
+	p.owned = append(p.owned, p.borrowed...)
+	p.borrowed = nil
+	if old != nil && old.preparation != nil {
+		// A forward lost during a WLAN change may also have been freshly
+		// published at the same host port. It belongs to the new binding.
+		old.preparation.owned = slices.DeleteFunc(old.preparation.owned, func(binding preparedForward) bool {
+			return slices.Contains(p.owned, binding)
+		})
+	}
+}
+
+func (p *PlatformProvider) releasePreparedForwards(ctx context.Context, deviceID string, owned []preparedForward) error {
+	owner := &p.Registry.forwards
+	owner.mu.Lock()
+	var releasing []preparedForward
+	kept := slices.DeleteFunc(owner.forwards[deviceID], func(binding preparedForward) bool {
+		if !slices.Contains(owned, binding) {
+			return false
+		}
+		releasing = append(releasing, binding)
+		return true
+	})
+	if len(kept) == 0 {
+		delete(owner.forwards, deviceID)
+	} else {
+		owner.forwards[deviceID] = kept
+	}
+	owner.mu.Unlock()
+	var result error
+	for _, binding := range releasing {
+		result = errors.Join(result, p.releaseForward(ctx, binding))
+	}
+	return result
+}
+
+// ReleaseHarmonyForwards ends remaining routes when the provider closes.
 func (p *PlatformProvider) ReleaseHarmonyForwards(ctx context.Context) error {
 	owner := &p.Registry.forwards
 	owner.mu.Lock()
@@ -163,8 +209,30 @@ func (p *PlatformProvider) ReleaseHarmonyForwards(ctx context.Context) error {
 }
 
 func (p *PlatformProvider) releaseForward(ctx context.Context, binding preparedForward) error {
-	node := "tcp:" + strconv.Itoa(binding.device)
-	_, err := Run(ctx, Command{Tool: p.Tool, Args: []string{"-t", binding.target, "fport", "rm", "tcp:" + strconv.Itoa(binding.host), node}, Timeout: 10 * time.Second})
+	host, node := "tcp:"+strconv.Itoa(binding.host), "tcp:"+strconv.Itoa(binding.device)
+	rows, err := p.HDCInventory(ctx, binding.target)
+	if err != nil {
+		return err
+	}
+	// HDC removes either direction by endpoint pair. After a WLAN change
+	// the original tuple may already be absent or belong to another target.
+	found := false
+	for _, row := range rows {
+		if row.First != host || row.Second != node {
+			continue
+		}
+		if found || row.Direction != "forward" || row.Target != binding.target {
+			return errors.New("HARMONY_FORWARD_DIRECTION_AMBIGUOUS")
+		}
+		found = true
+	}
+	if !found {
+		return nil
+	}
+	raw, err := Run(ctx, Command{Tool: p.Tool, Args: []string{"-t", binding.target, "fport", "rm", host, node}, Timeout: 10 * time.Second})
+	if err == nil && bytes.Contains(raw, []byte("[Fail]")) {
+		return errors.New("HARMONY_FORWARD_RELEASE_REFUSED")
+	}
 	return err
 }
 

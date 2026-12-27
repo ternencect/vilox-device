@@ -31,6 +31,8 @@ func (p *Provider) prepareAppCommand(ctx context.Context, record contracts.Prepa
 	if err != nil {
 		return err
 	}
+	// Either the temporary file or its rename may survive a lost receipt.
+	record.Bindings["appCommandPath"] = path
 	out, err := providers.Run(ctx, providers.Command{Tool: p.Tool, Args: []string{"-t", id, "shell", script}, Stdin: appCommandScript})
 	if err != nil {
 		return err

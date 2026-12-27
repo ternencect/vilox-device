@@ -18,7 +18,6 @@ const runnerAppName = "ViloxAutomation-Runner.app"
 type bundleInfo struct {
 	ID         string `json:"CFBundleIdentifier"`
 	Executable string `json:"CFBundleExecutable"`
-	Version    string `json:"CFBundleVersion"`
 }
 
 func (p *Provider) bundleInfo(ctx context.Context, bundle string) (bundleInfo, error) {

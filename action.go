@@ -102,13 +102,13 @@ func nativeTransportActFacts(err error) map[string]any {
 			written = true
 		}
 	}
-	outcome := "rejected_before_effect"
 	if written {
-		outcome = "unknown"
-	} else if transport == nil {
-		outcome = "unknown"
+		return inputFactMap("unknown", "", false, "unknown", "", true)
 	}
-	return inputFactMap(outcome, "", false, "", "", written)
+	if transport == nil {
+		return inputFactMap("unknown", "", false, "", "", false)
+	}
+	return inputFactMap("rejected_before_effect", "", false, "not_applied", "", false)
 }
 
 func actReplyError(reply contracts.NativeExecutionReply) error {
@@ -123,15 +123,14 @@ func actTransportError(err error) error {
 	return ActOutcomeError{cause: err, facts: nativeTransportActFacts(err)}
 }
 
-// TransportUnwritten reports whether a transport-level failure provably never
-// put a byte of the input on the wire. Binding and preparation refusals never
-// reach the transport at all, so they are unwritten by construction.
+// TransportUnwritten requires evidence that no input was sent. A protocol
+// failure already has a response, and an unclassified error proves nothing.
 func TransportUnwritten(err error) bool {
 	var transport *providers.TransportError
 	if errors.As(err, &transport) {
 		return !transport.Written
 	}
-	return true
+	return errors.Is(err, providers.ErrNativeBindingUnavailable)
 }
 
 // RecoveredInputError reports a recovered runner death with the one fact the
@@ -167,7 +166,7 @@ func ExecuteAction(ctx context.Context, provider providers.Provider, device cont
 		return ActResult{}, errors.New("AGENT_APP_CHANGED")
 	}
 	params := map[string]any{"app": app, "timeoutMs": int64(30000)}
-	if device.Platform == "ios" {
+	if device.Platform == "ios" && request.ExpectedApp == "" && request.TargetIdentity == nil {
 		params["followForeground"] = true
 	}
 	if request.Action == "type" && request.Sensitive && request.TargetIdentity != nil {

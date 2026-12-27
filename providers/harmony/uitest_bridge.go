@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -85,7 +86,7 @@ func uiTestBridgeArtifact(path, architecture string) ([]byte, error) {
 	return raw, nil
 }
 
-func (p *Provider) installUiTestBridge(ctx context.Context, r contracts.PreparationRecord, index int) (providers.PreparationResult, error) {
+func (p *Provider) installUiTestBridge(ctx context.Context, r contracts.PreparationRecord, index int, service *editorCaptureService) (providers.PreparationResult, error) {
 	name, err := uiTestBridgeName(r)
 	if err != nil {
 		return providers.PreparationResult{}, err
@@ -99,14 +100,20 @@ func (p *Provider) installUiTestBridge(ctx context.Context, r contracts.Preparat
 	if err != nil {
 		return providers.PreparationResult{}, err
 	}
+	defer os.Remove(path)
 	count, copyErr := file.Write(raw)
 	closeErr := file.Close()
 	if copyErr != nil || closeErr != nil || count != len(raw) {
 		return providers.PreparationResult{}, errors.New("HARMONY_UITEST_BRIDGE_SNAPSHOT_FAILED")
 	}
-	remote := "/data/local/tmp/" + name
-	if _, err = providers.Run(ctx, providers.Command{Tool: p.Tool, Args: []string{"-t", r.BaseDevice.DebugTarget, "file", "send", path, remote}}); err != nil {
+	// A cancelled transfer can leave a partial file at this preparation's path.
+	service.material = "/data/local/tmp/" + name
+	output, err := providers.Run(ctx, providers.Command{Tool: p.Tool, Args: []string{"-t", r.BaseDevice.DebugTarget, "file", "send", path, service.material}})
+	if err != nil {
 		return providers.PreparationResult{}, err
+	}
+	if bytes.Contains(output, []byte("[Fail]")) {
+		return providers.PreparationResult{}, errors.New("HARMONY_UITEST_BRIDGE_UPLOAD_REFUSED")
 	}
 	return providers.PreparationResult{Resources: providers.FinishedResources(r, index)}, nil
 }
@@ -149,23 +156,6 @@ func uiTestBridgeRequest(ctx context.Context, bridge uiTestBridge, operation str
 	return nil
 }
 
-var uiTestDaemon = regexp.MustCompile(`uitest start-daemon singleness --extension-name vilox-uitest-prepare_[0-9a-f]{32}\.so (prepare_[0-9a-f]{32}) 37192`)
-
-// runningUiTestBridges reads the device's process table, not Engine memory:
-// a daemon left by an earlier preparation or an earlier Engine keeps the
-// singleness slot and the bridge port until it is closed.
-func (p *Provider) runningUiTestBridges(ctx context.Context, d contracts.Device) ([]string, error) {
-	out, err := p.shell(ctx, d, []string{"ps", "-ef"})
-	if err != nil {
-		return nil, err
-	}
-	ids := []string{}
-	for _, m := range uiTestDaemon.FindAllStringSubmatch(string(out), -1) {
-		ids = append(ids, m[1])
-	}
-	return ids, nil
-}
-
 func uiTestBridgeStartFailure(code string, cause error) (providers.PreparationResult, error) {
 	if code == "" {
 		code = errs.CodeOf(cause)
@@ -176,7 +166,7 @@ func uiTestBridgeStartFailure(code string, cause error) (providers.PreparationRe
 	return providers.PreparationResult{}, &providers.PrepareError{Code: code, Cause: cause}
 }
 
-func (p *Provider) startUiTestBridge(ctx context.Context, r contracts.PreparationRecord, index int) (providers.PreparationResult, error) {
+func (p *Provider) startUiTestBridge(ctx context.Context, r contracts.PreparationRecord, index int, service *editorCaptureService) (providers.PreparationResult, error) {
 	name, err := uiTestBridgeName(r)
 	if err != nil {
 		return providers.PreparationResult{}, err
@@ -185,33 +175,14 @@ func (p *Provider) startUiTestBridge(ctx context.Context, r contracts.Preparatio
 	if err != nil {
 		return providers.PreparationResult{}, err
 	}
-	if err := uiTestBridgeRequest(ctx, bridge, "hello"); err == nil {
-		return providers.PreparationResult{Resources: providers.FinishedResources(r, index)}, nil
-	}
 	ready, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	stale, err := p.runningUiTestBridges(ready, r.BaseDevice)
-	if err != nil {
-		return uiTestBridgeStartFailure("", err)
+	if err := p.closePreviousBridge(ready, service, bridge.port); err != nil {
+		return uiTestBridgeStartFailure("HARMONY_UITEST_BRIDGE_STALE_DAEMON", err)
 	}
-	for _, id := range stale {
-		// The forward already maps the bridge port to the device listener the
-		// stale daemon holds. Its own close route ends OnRun once; never signal.
-		_ = uiTestBridgeRequest(ready, uiTestBridge{preparationID: id, port: bridge.port}, "close")
-	}
-	for len(stale) > 0 {
-		if stale, err = p.runningUiTestBridges(ready, r.BaseDevice); err != nil {
-			return uiTestBridgeStartFailure("HARMONY_UITEST_BRIDGE_STALE_DAEMON", err)
-		}
-		if len(stale) == 0 {
-			break
-		}
-		select {
-		case <-ready.Done():
-			return uiTestBridgeStartFailure("HARMONY_UITEST_BRIDGE_STALE_DAEMON", ready.Err())
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
+	// The close path embeds our preparation ID. Never shut down a daemon
+	// discovered by name or belonging to an earlier host process.
+	service.bridge = &bridge
 	if _, err := p.shell(ctx, r.BaseDevice, []string{"uitest", "start-daemon", "singleness", "--extension-name", name, r.PreparationID, "37192"}); err != nil {
 		return uiTestBridgeStartFailure("", err)
 	}
@@ -223,6 +194,64 @@ func (p *Provider) startUiTestBridge(ctx context.Context, r contracts.Preparatio
 		case <-ready.Done():
 			return uiTestBridgeStartFailure("HARMONY_UITEST_BRIDGE_START_FAILED", ready.Err())
 		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+func (p *Provider) closeBridge(ctx context.Context, target string, bridge uiTestBridge) error {
+	rows, err := p.proxyInventory(ctx, target)
+	if err != nil {
+		return err
+	}
+	present, err := streamForwardPresent(rows, target, "tcp:"+strconv.Itoa(bridge.port), "tcp:"+strconv.Itoa(providers.HarmonyUiTestDevicePort))
+	if err != nil {
+		return err
+	}
+	if !present {
+		return errors.New("HARMONY_UITEST_BRIDGE_FORWARD_MISSING")
+	}
+	return uiTestBridgeRequest(ctx, bridge, "close")
+}
+
+// The extension occupies the single UiTest slot. During replacement the
+// previous preparation is still registered until Bind. Close only its known
+// daemon through the new verified device route, even if the carrier changed.
+func (p *Provider) closePreviousBridge(ctx context.Context, current *editorCaptureService, port int) error {
+	p.editorMu.Lock()
+	var previous *editorCaptureService
+	for _, service := range p.editorServices {
+		if service != current && service.device.DeviceID == current.device.DeviceID {
+			previous = service
+			break
+		}
+	}
+	p.editorMu.Unlock()
+	if previous == nil {
+		return nil
+	}
+	previous.mu.Lock()
+	defer previous.mu.Unlock()
+	if previous.closed || previous.bridge == nil {
+		return nil
+	}
+	bridge := uiTestBridge{preparationID: previous.preparationID, port: port}
+	if err := p.closeBridge(ctx, current.route.target, bridge); err != nil {
+		return err
+	}
+	previous.bridge = nil
+	// The HTTP reply precedes OnRun returning and releasing the listener.
+	for {
+		output, err := p.shell(ctx, current.device, []string{"ps", "-ef"})
+		if err != nil {
+			return err
+		}
+		if !strings.Contains(string(output), "vilox-uitest-"+previous.preparationID+".so "+previous.preparationID+" 37192") {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
 		}
 	}
 }

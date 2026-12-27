@@ -5,7 +5,7 @@ allprojects { project ->
         if (project.plugins.hasPlugin('com.android.application')) {
             project.tasks.register('viloxRuntimeInventory') {
                 doLast {
-                    def artifacts = project.configurations.getByName('debugRuntimeClasspath')
+                    def artifacts = project.configurations.getByName('releaseRuntimeClasspath')
                         .resolvedConfiguration.resolvedArtifacts.collect { artifact ->
                             [group: artifact.moduleVersion.id.group, name: artifact.name,
                              version: artifact.moduleVersion.id.version, classifier: artifact.classifier,

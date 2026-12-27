@@ -191,12 +191,14 @@ internal class NativeExecutor(private val ui: UiAutomation, private val session:
             override fun input(action: NativeActAction, target: ActTarget?, destination: ActTarget?, current: () -> Unit): InputCompletion {
                 val scopedCurrent = {
                     current()
-                    ui.withObservationRoot(observationScope) { root ->
-                        if (root?.packageName?.toString() != request.app) throw NativeActAbort("APP_NOT_FOREGROUND")
+                    when {
+                        target == null -> if (appFocus.current(current) != request.app) throw NativeActAbort("APP_NOT_FOREGROUND")
+                        target.point == null -> capture.checkInputWindow(request.app, target.frame.windowId, null, current)
+                        else -> ui.withObservationRoot(observationScope) { root ->
+                            if (root?.packageName?.toString() != request.app) throw NativeActAbort("APP_NOT_FOREGROUND")
+                        }
                     }
                 }
-                // Press and scrollUntil contacts validate scope at each DOWN
-                // boundary. Other operations retain per-step scoped checks.
                 current()
                 return actDriver.inputWithControlCheck(action, target, destination, scopedCurrent, current, task.deadlineMs)
             }
@@ -235,7 +237,9 @@ internal class NativeExecutor(private val ui: UiAutomation, private val session:
         private val nativeFrames = java.util.IdentityHashMap<ActFrame, NativeCapture.ActFrame>()
         override fun sample(pointer: Boolean, deadline: Long, current: () -> Unit): ActFrame {
             if (pointer && Build.VERSION.SDK_INT < 30) throw NativeActAbort("TARGET_FACT_UNAVAILABLE")
-            var source = capture.actFrame(deadline, pointer, current)
+            val request = activeAct
+            val needsPresentation = pointer && (request?.target?.point != null || request?.action?.to?.point != null)
+            var source = capture.actFrame(deadline, pointer, needsPresentation, current)
             // Switching between regular and protected editors can replace the IME.
             // Its temporary absence exposes controls that will immediately move.
             while (activeAct?.action?.kind == "scrollUntil" && keyboardSwitchWindow == source.windowId && source.app == selectedApp &&
@@ -244,7 +248,7 @@ internal class NativeExecutor(private val ui: UiAutomation, private val session:
                 val generation = source.generation
                 source.close()
                 capture.waitActChange(generation, deadline, current)
-                source = capture.actFrame(deadline, pointer, current)
+                source = capture.actFrame(deadline, pointer, needsPresentation, current)
             }
             if (activeAct?.action?.kind == "scrollUntil") keyboardSwitchWindow = null
             lateinit var frame: ActFrame
@@ -257,7 +261,7 @@ internal class NativeExecutor(private val ui: UiAutomation, private val session:
 
         override fun check(target: ActTarget, current: () -> Unit) {
             val source = checkNotNull(nativeFrames[target.frame])
-            val node = target.ref?.let { source.targets[it] }
+            val node = target.ref?.let { source.targets[it] ?: throw NativeActAbort("TARGET_NOT_FOUND") }
             val identity = activeAct?.targetIdentity
             if (node != null) {
                 val refreshed = if (identity == null) node.refresh() else try {
@@ -268,6 +272,8 @@ internal class NativeExecutor(private val ui: UiAutomation, private val session:
                     catch (_: Exception) { throw NativeActAbort("TARGET_FACT_UNAVAILABLE") }
                 if (!refreshed) throw NativeActAbort(if (identity == null) "TARGET_NOT_FOUND" else "TARGET_FACT_UNAVAILABLE")
                 if (identity != null) validateLiveTargetIdentity(node, source, identity)
+                else if (node.windowId != source.windowId || node.packageName?.toString() != source.app)
+                    throw NativeActAbort("TARGET_NOT_STABLE")
                 if (!node.isVisibleToUser && !(target.textInput && node.isEditable && node.isFocused))
                     throw NativeActAbort("TARGET_NOT_VISIBLE")
                 if (!node.isEnabled) throw NativeActAbort("TARGET_NOT_ENABLED")
@@ -289,10 +295,7 @@ internal class NativeExecutor(private val ui: UiAutomation, private val session:
                 // scrollable values retain their original live comparison.
                 val fields = if (target.allowDescendantHit && NativeNodeFacts.value(old, "scrollable") == null)
                     NativeNodeFacts.targetFields - "scrollable" else NativeNodeFacts.targetFields
-                if (NativeNodeFacts.unavailable(old, fields) || NativeNodeFacts.unavailable(live, fields)) throw NativeActAbort("TARGET_FACT_UNAVAILABLE")
-                for (field in fields) {
-                    if (NativeNodeFacts.value(old, field)?.toString() != NativeNodeFacts.value(live, field)?.toString()) throw NativeActAbort("TARGET_NOT_STABLE")
-                }
+                NativeNodeFacts.checkTarget(old, live, fields)
                 target.point?.let { point -> requireNodeHit(target, source, point) }
             }
             current()
@@ -460,7 +463,10 @@ internal class NativeExecutor(private val ui: UiAutomation, private val session:
                     val duration = action.durationMs ?: NativeIdentity.gestureDurationMs
                     val settleScroll = action.kind == "scrollUntil" ||
                         (action.kind == "swipe" && destination == null && action.durationMs == null && target.ref != null)
-                    val execute: (InputSequence) -> Boolean = { sequence ->
+                    val execute: (InputSequence) -> Boolean = move@{ sequence ->
+                        if (action.kind == "swipe" && !settleScroll) {
+                            return@move performSwipe(sequence, from, to, duration, checkpoint)
+                        }
                         var down = 0L
                         val first = NativeEvent("touch", "down", x = from.first, y = from.second)
                         var success = if (settleScroll) sequence.sendPrepared(first) {
@@ -580,24 +586,22 @@ internal class NativeExecutor(private val ui: UiAutomation, private val session:
                 .put("targetRef", target.ref ?: JSONObject.NULL)
                 .put("targetBounds", target.bounds?.let { org.json.JSONArray(it.toArray().toList()) } ?: JSONObject.NULL)
                 .put("destinationRef", destination?.ref ?: JSONObject.NULL)
-            val contactAdmission = action.kind in setOf("tap", "longPress", "doubleTap", "scrollUntil")
-            // A scrollUntil swipe has one touch-focus lease. Revalidate its
-            // target/window/hit before DOWN; MOVE/UP retain owner/deadline and
-            // per-event display guards without another AX-root roundtrip.
-            val contactCurrent = if (contactAdmission) checkpoint else current
+            // Preserve the per-step scope checks for drag, swipe and pinch.
+            // Press and scroll contacts only need the full window check at DOWN.
+            val contactCurrent = if (action.kind in setOf("tap", "longPress", "doubleTap", "scrollUntil")) checkpoint else current
             return settleAppend(runPointerInput(expected, evidence, contactCurrent, {
-                check(target, contactCurrent)
-                destination?.let { check(it, contactCurrent) }
-            }, body, checkFirstContact = contactAdmission, checkLaterContacts = action.kind != "doubleTap"))
+                check(target, checkpoint)
+                destination?.let { check(it, checkpoint) }
+                capture.checkInputWindow(target.frame.app, target.frame.windowId, target.frame.geometry(), checkpoint)
+            }, body, checkpoint))
         }
     }
 
     private fun geometryOf(target: ActTarget) = InputDisplayGeometry(requireNotNull(target.frame.rotation), target.frame.width, target.frame.height)
 
     private fun runPointerInput(expected: InputDisplayGeometry, evidence: JSONObject, current: () -> Unit,
-        checkNextContact: () -> Unit,
-        body: (InputSequence) -> Boolean, checkFirstContact: Boolean = false,
-        checkLaterContacts: Boolean = true): InputCompletion {
+        checkFirstContact: () -> Unit, body: (InputSequence) -> Boolean,
+        checkpoint: () -> Unit = current): InputCompletion {
         // Keep the admitted frame/target throughout this sequence. These
         // public display reads do not query AX or infer an app receiver.
         val facts = mutableListOf<InputGeometryFact>()
@@ -628,9 +632,8 @@ internal class NativeExecutor(private val ui: UiAutomation, private val session:
                 // a doubleTap's second contact does not repeat that admission.
                 // UP closes its existing touch focus and needs only the owner,
                 // deadline and display checks, not another AX-root roundtrip.
-                if (event.kind == "touch" && event.action == "down" &&
-                    (if (sequence.completedTouchContacts == 0) checkFirstContact else checkLaterContacts)) {
-                    try { checkNextContact() }
+                if (event.kind == "touch" && event.action == "down" && sequence.completedTouchContacts == 0) {
+                    try { checkFirstContact() }
                     catch (error: NativePreflight.Rejected) {
                         downGuardRejected = true
                         downGuardExceptionType = nativeDiagnosticExceptionType(error)
@@ -650,6 +653,7 @@ internal class NativeExecutor(private val ui: UiAutomation, private val session:
                 // not_applied; after DOWN it must close and stay unknown.
                 if (geometryUnavailable) throw NativeActAbort("INPUT_GEOMETRY_UNAVAILABLE")
                 if (changed) throw NativeActAbort("INPUT_GEOMETRY_CHANGED")
+                checkpoint()
             }
             override fun inject(event: NativeEvent): Boolean = sink.inject(event)
             override fun afterInject(event: NativeEvent, accepted: Boolean?, contactOpen: Boolean, failure: Exception?) {
@@ -670,7 +674,7 @@ internal class NativeExecutor(private val ui: UiAutomation, private val session:
                 if (geometryUnavailable) "INPUT_GEOMETRY_UNAVAILABLE" else "INPUT_GEOMETRY_CHANGED"
             } else completion.code,
             partial = true) else if (completion.effect == "not_applied" &&
-                completion.code in setOf("INPUT_GEOMETRY_CHANGED", "INPUT_GEOMETRY_UNAVAILABLE"))
+                (downGuardRejected || completion.code in setOf("INPUT_GEOMETRY_CHANGED", "INPUT_GEOMETRY_UNAVAILABLE")))
             completion.copy(status = "rejected") else completion
         facts.forEach { fact ->
             android.util.Log.i("ViloxTiming", JSONObject(evidence.toString()).put("event", "act_input_geometry")
@@ -703,6 +707,34 @@ internal class NativeExecutor(private val ui: UiAutomation, private val session:
             if (remaining <= 0) return
             SystemClock.sleep(minOf(10, remaining))
         }
+    }
+
+    private fun performSwipe(
+        sequence: InputSequence, from: Pair<Float, Float>, to: Pair<Float, Float>,
+        duration: Long, checkpoint: () -> Unit,
+    ): Boolean {
+        var down = 0L
+        val first = NativeEvent("touch", "down", x = from.first, y = from.second)
+        val started = sequence.sendPrepared(first) {
+            down = SystemClock.uptimeMillis()
+            first.copy(down = down, time = down)
+        }
+        if (!started) return false
+        val samples = 10
+        for (index in 1..samples) {
+            waitInputUntil(down + duration * index / samples, checkpoint)
+            // A synchronous injection can finish after several more samples
+            // became due. Keep the first movement, midpoint and endpoint even
+            // then, so a slow DOWN cannot turn the swipe into one large jump.
+            val anchor = index == 1 || index == samples / 2 || index == samples
+            if (!anchor && SystemClock.uptimeMillis() >= down + duration * (index + 1) / samples) continue
+            val progress = index.toFloat() / samples
+            val move = NativeEvent("touch", "move",
+                x = from.first + (to.first - from.first) * progress,
+                y = from.second + (to.second - from.second) * progress, down = down)
+            if (!sequence.send(move)) return false
+        }
+        return sequence.send(NativeEvent("touch", "up", x = to.first, y = to.second, down = down))
     }
 
     // A multiline editor can consume the entire gesture even when AX marks
@@ -932,14 +964,16 @@ internal class NativeExecutor(private val ui: UiAutomation, private val session:
                         sequence.verify {
                             // AccessibilityNodeInfo remains bound to the original native node;
                             // keyboard-driven layout changes never become a fresh selector lookup.
-                            target.refresh() && target.isEditable && target.isEnabled &&
-                                target.isVisibleToUser && appFocus.current { session.checkCurrent(admitted) } == params.getString("app") &&
+                            capture.checkBoundInput(command) { session.checkCurrent(admitted) }
+                            target.isEditable && target.isEnabled && target.isVisibleToUser &&
+                                appFocus.current { session.checkCurrent(admitted) } == params.getString("app") &&
                                 (target.isPassword || TextEdit.exposedValue(target.text?.toString(), target.isEditable, semantics.isShowingHintText) == original)
                         } && (target.isFocused || sequence.perform {
                             target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                         }) && sequence.verify {
                             // Focus the same native handle so a following Enter addresses this editor.
-                            target.refresh() && target.isFocused
+                            capture.checkBoundInput(command) { session.checkCurrent(admitted) }
+                            target.isFocused
                         } && sequence.perform {
                             TextInput.perform(context, target, text, replace, original.length)
                         } && (replace && sequence.verify {
@@ -1000,7 +1034,10 @@ internal class NativeExecutor(private val ui: UiAutomation, private val session:
                     val duration = params.optLong("durationMs",NativeIdentity.gestureDurationMs)
                     val origin = from.getDouble(0).toFloat() to from.getDouble(1).toFloat()
                     val target = to.getDouble(0).toFloat() to to.getDouble(1).toFloat()
-                    val execute: (InputSequence) -> Boolean = { sequence ->
+                    val execute: (InputSequence) -> Boolean = move@{ sequence ->
+                        if (operation == "swipe") {
+                            return@move performSwipe(sequence, origin, target, duration) { session.checkCurrent(admitted) }
+                        }
                         val down = SystemClock.uptimeMillis()
                         var success = sequence.send(NativeEvent("touch", "down", x = origin.first, y = origin.second, down = down))
                         if (success && operation == "drag") waitInputUntil(SystemClock.uptimeMillis() + ViewConfiguration.getLongPressTimeout() + 50) { session.checkCurrent(admitted) }
@@ -1050,10 +1087,12 @@ internal class NativeExecutor(private val ui: UiAutomation, private val session:
         } catch (error: Exception) { return session.finish(admitted, "rejected", NativePreflight.terminalBasis(error)) }
         val current = { session.checkCurrent(admitted) }
         val completion = pointerGeometry?.let { runPointerInput(it, requireNotNull(pointerEvidence), current,
-            { capture.validate(command, current) }, body,
-            checkFirstContact = operation in setOf("tap", "longPress", "doubleTap"),
-            checkLaterContacts = operation != "doubleTap") }
-            ?: InputSequence(sink, current, capture::generation).run(body)
+            { capture.checkBoundInput(command, current) }, body) }
+            ?: InputSequence(sink, current, capture::generation).run { sequence ->
+                if (operation in setOf("key", "background") && appFocus.current(current) != params.getString("app"))
+                    throw NativeActAbort("APP_NOT_FOREGROUND")
+                body(sequence)
+            }
         var readback: AppendReadback? = null
         if (appendNode != null) {
             readback = capture.readAppendResult(appendNode!!, completion, appendMaxTextLength, appendProtected,

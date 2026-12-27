@@ -8,6 +8,7 @@ FOUNDATION_EXPORT NSErrorDomain const ViloxNativeErrorDomain;
 typedef NS_ENUM(NSInteger, ViloxNativeErrorCode) {
     ViloxNativeErrorCodeFailure = 1,
     ViloxNativeErrorCodeCaptureChanged = 2,
+    ViloxNativeErrorCodeInjectionUnconfirmed = 3,
 };
 
 // The only Objective-C exception boundary and private XCTest surface in the runner.
@@ -86,12 +87,10 @@ typedef NS_ENUM(NSInteger, ViloxNativeErrorCode) {
 // reach XCTest's verdict. No XCTest-sanitized human text crosses this boundary.
 + (nullable XCUIScreenshot *)mainScreenScreenshotWithError:(NSError **)error;
 
-// System-owned alerts are hosted by SpringBoard even when the tested App
-// remains foreground. This is a read fact used to select the observation
-// source, not an input authority.
 + (UIImage *)displayImage:(UIImage *)image orientation:(NSInteger)orientation
     NS_SWIFT_NAME(displayImage(_:orientation:));
-+ (BOOL)springboardAlertPresent;
+// SpringBoard alerts own input even when the app still reports foreground.
++ (nullable NSNumber *)springboardAlertPresentWithError:(NSError **)error;
 @end
 
 NS_ASSUME_NONNULL_END

@@ -33,16 +33,16 @@ type Provider struct {
 	processTool    string
 	socketTool     string
 	editorMu       sync.Mutex
-	editorServices map[string]*editorCaptureService
+	editorServices map[string]*editorCaptureService // by preparation ID, including a candidate before Bind
 	proxyMu        sync.Mutex
-	proxyPorts     map[string]int
+	proxyRoutes    map[string]harmonyReverseRoute
 	wlanProxies    map[string]wlanProxyChange
 	dumpMu         sync.Mutex
 	dumpGates      map[string]chan struct{}
 }
 
 func New(tool string, r *providers.AgentRegistry) *Provider {
-	p := &Provider{PlatformProvider: &providers.PlatformProvider{Name: "harmony", Tool: tool, Registry: r}, emulatorTool: "/Applications/DevEco-Studio.app/Contents/tools/emulator/Emulator", processTool: "/bin/ps", socketTool: "/usr/sbin/lsof", proxyPorts: map[string]int{}, wlanProxies: map[string]wlanProxyChange{}}
+	p := &Provider{PlatformProvider: &providers.PlatformProvider{Name: "harmony", Tool: tool, Registry: r}, emulatorTool: "/Applications/DevEco-Studio.app/Contents/tools/emulator/Emulator", processTool: "/bin/ps", socketTool: "/usr/sbin/lsof", proxyRoutes: map[string]harmonyReverseRoute{}, wlanProxies: map[string]wlanProxyChange{}}
 	if r != nil && r.Root != "" {
 		// Registry.Root is <engine root>/preparation; proxy ownership belongs
 		// to the Engine state root alongside netplane's ports.json.
@@ -231,7 +231,7 @@ func (p *Provider) PlanPreparation(ctx context.Context, r contracts.PreparationR
 	providers.AddStep(&r, "wake_screen")
 	providers.AddStep(&r, "install")
 	providers.AddStep(&r, "configure")
-	providers.AddStep(&r, "editor_service", "harmony_editor_jobs", "harmony_editor_service")
+	providers.AddStep(&r, "editor_service", "harmony_editor_service")
 	providers.AddStep(&r, "editor_forward", "harmony_editor_forward")
 	if backend == "extension" {
 		providers.AddStep(&r, "uitest_material", "harmony_uitest_material")
@@ -244,64 +244,69 @@ func (p *Provider) PlanPreparation(ctx context.Context, r contracts.PreparationR
 	return r, nil
 }
 func (p *Provider) ExecutePreparation(ctx context.Context, r contracts.PreparationRecord, index int) (providers.PreparationResult, error) {
-	target := r.BaseDevice.DebugTarget
 	switch r.Steps[index].Kind {
 	case "wake_screen":
-		if err := p.wakeHarmonyScreen(ctx, r.BaseDevice); err != nil {
-			return providers.PreparationResult{}, err
-		}
-		return providers.PreparationResult{}, nil
+		return providers.PreparationResult{}, p.wakeHarmonyScreen(ctx, r.BaseDevice)
 	case "install":
 		return p.executeHAPInstallation(ctx, r, index)
+	case "configure":
+		bootstrap := providers.NewBootstrap(r.DeviceID, r.PreparationID, "127.0.0.1", providers.HarmonyNativeDevicePort, providers.SystemApps(r))
+		binding, err := p.configureEditor(ctx, r, bootstrap)
+		if err != nil {
+			return providers.PreparationResult{}, err
+		}
+		binding["configurationPreparationId"] = r.PreparationID
+		return providers.PreparationResult{Binding: binding, Resources: providers.FinishedResources(r, index)}, nil
 	case "editor_service":
 		if err := p.startEditorService(r); err != nil {
 			return providers.PreparationResult{}, err
 		}
 		return providers.PreparationResult{Resources: providers.FinishedResources(r, index)}, nil
+	}
+	service, err := p.lockPreparation(r.DeviceID, r.PreparationID, r.BaseDevice.DebugTarget)
+	if err != nil {
+		return providers.PreparationResult{}, err
+	}
+	defer service.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return providers.PreparationResult{}, err
+	}
+	target := r.BaseDevice.DebugTarget
+	switch r.Steps[index].Kind {
 	case "editor_forward":
-		if err := p.openEditorForward(ctx, r); err != nil {
-			return providers.PreparationResult{}, err
-		}
-		return providers.PreparationResult{Resources: providers.FinishedResources(r, index)}, nil
-	case "uitest_material":
-		return p.installUiTestBridge(ctx, r, index)
-	case "uitest_forward":
-		port := providers.BindingInt(r, "harmonyUiTestForwardPort")
-		actual, err := p.PlatformProvider.ForwardHarmony(ctx, r.DeviceID, target, port, providers.HarmonyUiTestDevicePort)
+		created, err := p.publishReverse(ctx, service.route, false)
 		if err != nil {
 			return providers.PreparationResult{}, err
 		}
-		return providers.PreparationResult{Binding: map[string]any{"harmonyUiTestForwardPort": actual}, Resources: providers.FinishedResources(r, index)}, nil
+		service.editorPublished = created
+		return providers.PreparationResult{Resources: providers.FinishedResources(r, index)}, nil
+	case "uitest_material":
+		return p.installUiTestBridge(ctx, r, index, service)
 	case "uitest_start":
-		return p.startUiTestBridge(ctx, r, index)
-	case "configure":
-		bootstrap := providers.NewBootstrap(r.DeviceID, r.PreparationID, "127.0.0.1", 37191, providers.SystemApps(r))
-		editorBinding, e := p.configureEditor(ctx, r, bootstrap)
-		if e != nil {
-			return providers.PreparationResult{}, e
+		return p.startUiTestBridge(ctx, r, index, service)
+	case "uitest_forward", "forward":
+		devicePort := providers.HarmonyNativeDevicePort
+		if r.Steps[index].Kind == "uitest_forward" {
+			devicePort = providers.HarmonyUiTestDevicePort
 		}
-		port, e := providers.FreePort()
-		if e != nil {
-			return providers.PreparationResult{}, e
+		port, err := providers.FreePort()
+		if err != nil {
+			return providers.PreparationResult{}, err
 		}
-		binding := editorBinding
-		binding["configurationPreparationId"] = r.PreparationID
-		binding["forwardPort"], binding["forwardTarget"], binding["endpoint"] = port, "tcp:37191", "http://127.0.0.1:"+strconv.Itoa(port)
-		if providers.BindingString(r, "harmonyUiTestBackend") == "extension" {
-			capturePort, err := providers.FreePort()
-			if err != nil {
-				return providers.PreparationResult{}, err
-			}
-			binding["harmonyUiTestForwardPort"] = capturePort
+		// The common preparation owns new forwards and adopts borrowed ones
+		// only at Bind. Its release calls this provider before removing them.
+		actual, err := p.ForwardHarmony(ctx, r.DeviceID, target, port, devicePort)
+		if err != nil {
+			return providers.PreparationResult{}, err
+		}
+		binding := map[string]any{}
+		if devicePort == providers.HarmonyUiTestDevicePort {
+			binding["harmonyUiTestForwardPort"] = actual
+		} else {
+			binding["forwardPort"], binding["forwardTarget"] = actual, "tcp:"+strconv.Itoa(devicePort)
+			binding["endpoint"] = "http://127.0.0.1:" + strconv.Itoa(actual)
 		}
 		return providers.PreparationResult{Binding: binding, Resources: providers.FinishedResources(r, index)}, nil
-	case "forward":
-		port := providers.BindingInt(r, "forwardPort")
-		actual, e := p.PlatformProvider.ForwardHarmony(ctx, r.DeviceID, target, port, providers.HarmonyNativeDevicePort)
-		if e != nil {
-			return providers.PreparationResult{}, e
-		}
-		return providers.PreparationResult{Binding: map[string]any{"forwardPort": actual, "endpoint": "http://127.0.0.1:" + strconv.Itoa(actual)}, Resources: providers.FinishedResources(r, index)}, nil
 	case "launch":
 		if e := p.terminateApp(ctx, r.BaseDevice, "dev.vilox.mobile", providers.Run); e != nil {
 			return providers.PreparationResult{}, e
@@ -318,18 +323,12 @@ func (p *Provider) ExecutePreparation(ctx context.Context, r contracts.Preparati
 		if e = p.startRunner(r, []string{"-t", target, "shell", strings.Join(words, " ")}); e != nil {
 			return providers.PreparationResult{}, e
 		}
+		service.launcher = providers.ProcessKey(r)
 		return providers.PreparationResult{Resources: providers.FinishedResources(r, index)}, nil
 	case "native_connect":
-		result, err := p.ConnectPrepared(ctx, r, index, providers.BindingString(r, "endpoint"))
-		if err != nil {
-			return result, err
-		}
-		if providers.BindingString(r, "harmonyUiTestBackend") == "public-api26" {
-			if err := p.ProbeControl(ctx, result.Device); err != nil {
-				return result, err
-			}
-		}
-		return result, nil
+		// ConnectPrepared qualifies the live SDK and observes this session's
+		// tree before Bind. Publication is the final preparation effect.
+		return p.ConnectPrepared(ctx, r, index, providers.BindingString(r, "endpoint"))
 	default:
 		return providers.PreparationResult{}, errors.New("UNKNOWN_PREPARATION_STEP")
 	}

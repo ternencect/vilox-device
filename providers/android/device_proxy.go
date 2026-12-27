@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/vilox-io/vilox-device/contracts"
-	"github.com/vilox-io/vilox-device/providers"
 )
 
 // Android emulators present 127.0.0.1 as device loopback. Capture listens on
@@ -38,11 +37,7 @@ func (p *Provider) SetDeviceProxy(ctx context.Context, d contracts.Device, addre
 		if err := p.clearReverse(ctx, d, port); err != nil {
 			return err
 		}
-		if _, err := providers.Run(ctx, providers.Command{
-			Tool:    p.Tool,
-			Args:    []string{"-s", d.DebugTarget, "reverse", node, node},
-			Timeout: 10 * time.Second,
-		}); err != nil {
+		if _, err := p.runDevice(ctx, d, 10*time.Second, "reverse", node, node); err != nil {
 			return err
 		}
 		p.setProxyPort(d.DeviceID, port)
@@ -203,11 +198,7 @@ func (p *Provider) clearReverse(ctx context.Context, d contracts.Device, port in
 		return errors.New("ANDROID_EXPLICIT_DEBUG_TARGET_REQUIRED")
 	}
 	node := "tcp:" + strconv.Itoa(port)
-	raw, err := providers.Run(ctx, providers.Command{
-		Tool:    p.Tool,
-		Args:    []string{"-s", d.DebugTarget, "reverse", "--list"},
-		Timeout: 5 * time.Second,
-	})
+	raw, err := p.runDevice(ctx, d, 5*time.Second, "reverse", "--list")
 	if err != nil {
 		return err
 	}
@@ -226,20 +217,12 @@ func (p *Provider) clearReverse(ctx context.Context, d contracts.Device, port in
 	if !present {
 		return nil
 	}
-	_, err = providers.Run(ctx, providers.Command{
-		Tool:    p.Tool,
-		Args:    []string{"-s", d.DebugTarget, "reverse", "--remove", node},
-		Timeout: 10 * time.Second,
-	})
+	_, err = p.runDevice(ctx, d, 10*time.Second, "reverse", "--remove", node)
 	return err
 }
 
 func (p *Provider) readProxyValue(ctx context.Context, d contracts.Device) (string, error) {
-	raw, err := providers.Run(ctx, providers.Command{
-		Tool:    p.Tool,
-		Args:    []string{"-s", d.DebugTarget, "shell", "settings", "get", "global", "http_proxy"},
-		Timeout: 10 * time.Second,
-	})
+	raw, err := p.runDevice(ctx, d, 10*time.Second, "shell", "settings", "get", "global", "http_proxy")
 	if err != nil {
 		return "", err
 	}
@@ -247,11 +230,7 @@ func (p *Provider) readProxyValue(ctx context.Context, d contracts.Device) (stri
 }
 
 func (p *Provider) writeProxyValue(ctx context.Context, d contracts.Device, value string) error {
-	_, err := providers.Run(ctx, providers.Command{
-		Tool:    p.Tool,
-		Args:    []string{"-s", d.DebugTarget, "shell", "settings", "put", "global", "http_proxy", proxySettingValue(value)},
-		Timeout: 10 * time.Second,
-	})
+	_, err := p.runDevice(ctx, d, 10*time.Second, "shell", "settings", "put", "global", "http_proxy", proxySettingValue(value))
 	return err
 }
 
@@ -287,11 +266,7 @@ func (p *Provider) verifyProxyReachable(ctx context.Context, d contracts.Device,
 		"if command -v nc >/dev/null 2>&1; then { printf 'HEAD http://vilox.ca/ HTTP/1.1\\r\\nHost: vilox.ca\\r\\nConnection: close\\r\\n\\r\\n'; sleep 2; } | { if command -v timeout >/dev/null 2>&1; then timeout 5 nc %s %d; else nc %s %d; fi; } 2>/dev/null; else echo VILOX_PROXY_PROBE_TOOL_MISSING; fi; exit 0",
 		host, port, host, port,
 	)
-	raw, err := providers.Run(ctx, providers.Command{
-		Tool:    p.Tool,
-		Args:    []string{"-s", d.DebugTarget, "shell", script},
-		Timeout: 8 * time.Second,
-	})
+	raw, err := p.runDevice(ctx, d, 8*time.Second, "shell", script)
 	if err != nil {
 		return err
 	}

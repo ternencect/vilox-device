@@ -36,7 +36,7 @@ Tool `vilox_app` supports list, install (absolute path), launch, stop and uninst
 Add the module at the published release tag:
 
 ```sh
-go get github.com/vilox-io/vilox-device@v0.1.2
+go get github.com/vilox-io/vilox-device@v0.1.3
 ```
 
 ```go
@@ -82,13 +82,18 @@ go vet ./...
 go test ./...
 npm ci --ignore-scripts
 node --test device/harmony/tests/*.test.mjs
-python3 third_party/scrcpy/build.py --gradle /path/to/gradle --android-sdk "$ANDROID_HOME"
-python3 packaging/runtime.py --gradle /path/to/gradle --output dist/runtime
+python3 third_party/scrcpy/build.py --gradle .toolchains/gradle-9.4.1/bin/gradle --android-sdk "$ANDROID_HOME"
+git diff --exit-code HEAD -- third_party/scrcpy
+python3 packaging/runtime.py --gradle .toolchains/gradle-8.13/bin/gradle --output dist/runtime
 python3 packaging/release.py build --runtime dist/runtime --output dist/assets
 python3 packaging/release.py verify --assets dist/assets
 ```
 
-The build uses Gradle 8.13, JDK 17, Android SDK 36, Xcode, DevEco Studio and OpenHarmony SDK. Build both HAP modules in one runtime build. Run `python3 contracts/generate.py` after changing executor inputs. For UiTest bridge changes run `python3 scripts/build-harmony.py --bridge-only` and include both bridge binaries.
+Use JDK 17, Android SDK 36 with Build Tools 36.0.0, Xcode, DevEco Studio and OpenHarmony SDK. The release runner uses Gradle 9.4.1 for scrcpy (AGP 9.1.0, `SCRCPY_GRADLE`) and 8.13 for the Android executor (AGP 8.10.0, `GRADLE`). Both variables select executables. Build both HAP modules in one runtime build. Run `python3 contracts/generate.py` after changing executor inputs. For UiTest bridge changes run `python3 scripts/build-harmony.py --bridge-only` and include both bridge binaries.
+
+The scrcpy build extracts a fresh copy of the archive pinned by `third_party/scrcpy/source.lock.json`. Add `--offline` to the scrcpy command to use the cached `third_party/scrcpy/source.tar.gz` and Gradle dependencies. The build publishes `build/scrcpy-server` only after matching the reviewed `artifact.json`. For an intentional baseline change, review the source lock and license, run the same build with `--update-receipt`, inspect `git diff -- third_party/scrcpy`, then rebuild without the flag. Review server version changes with the Android preview client.
+
+Both archives include `native/compliance/sbom.json` with the Android release graph and Harmony runtime declarations. Referenced license texts and provenance files are relative to `native/compliance/`. Runtime packaging uses the verified Apache 2.0 text cached under `.checks/license-source-cache/` by the mobile collector. Unresolved entries block release.
 
 Set VERSION before building. Build each release once and reuse its Runtime archive for the matching Vilox module pin. For public distribution pass `--signing-key` to the release build with the matching external Ed25519 PKCS8 PEM and publish both archives, SHA256SUMS and SHA256SUMS.sig under the matching v-prefixed tag. Unsigned builds are local candidates.
 

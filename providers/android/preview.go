@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,7 +45,7 @@ func (p *Provider) Video(ctx context.Context, d contracts.Device, artifact strin
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("preview server artifact is not a regular file")
 	}
-	transport, err := p.pinLifecycleTransport(ctx, d)
+	transport, err := p.transport(d)
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +107,11 @@ func (p *Provider) Video(ctx context.Context, d contracts.Device, artifact strin
 	if conn == nil {
 		return nil, errors.New("preview connection unavailable")
 	}
-	owned := &previewConn{Conn: conn, closeExtra: cleanup, closed: make(chan struct{})}
+	sizeCtx, stopSize := context.WithCancel(ctx)
+	owned := &previewConn{Conn: conn, closeExtra: func() error {
+		stopSize()
+		return cleanup()
+	}, closed: make(chan struct{})}
 	closeOnFailure = owned.Close
 	// Closing the preview also ends this watcher when its caller owns a longer
 	// lived context. Cancellation must interrupt the initial stream handshake too.
@@ -123,5 +128,49 @@ func (p *Provider) Video(ctx context.Context, d contracts.Device, artifact strin
 		return nil, err
 	}
 	_ = conn.SetReadDeadline(time.Time{})
+	// Read from the scrcpy launch transport itself. A replacement handle
+	// cannot supply geometry for a still-buffered frame from this stream.
+	reader.ResolveInputSize = func(width, height int) (int, int) {
+		raw, err := providers.Run(sizeCtx, shellCommand(transport, id, []string{"wm", "size"}, 3*time.Second))
+		if err != nil {
+			return 0, 0
+		}
+		return previewInputSize(string(raw), width, height)
+	}
 	return reader, nil
+}
+
+var screenSize = regexp.MustCompile(`^(Physical|Override) size: ([1-9][0-9]{0,4})x([1-9][0-9]{0,4})$`)
+
+// wm size reports the natural orientation. Use the current override, and
+// orient it like this session. Allow only rounding of the encoded short edge
+// to the nearest multiple of eight; a different aspect is not touchable.
+func previewInputSize(raw string, width, height int) (int, int) {
+	lines := strings.Split(strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n")), "\n")
+	if len(lines) > 2 {
+		return 0, 0
+	}
+	var x, y int
+	for i, line := range lines {
+		match := screenSize.FindStringSubmatch(line)
+		if match == nil || (i == 0) != (match[1] == "Physical") {
+			return 0, 0
+		}
+		x, _ = strconv.Atoi(match[2])
+		y, _ = strconv.Atoi(match[3])
+		if x > 16384 || y > 16384 {
+			return 0, 0
+		}
+	}
+	if (width > height) != (x > y) {
+		x, y = y, x
+	}
+	if width > x || height > y || (width == height) != (x == y) {
+		return 0, 0
+	}
+	delta := width*y - height*x
+	if delta != 0 && (min(width, height)%8 != 0 || max(delta, -delta) > 4*max(x, y)) {
+		return 0, 0
+	}
+	return x, y
 }

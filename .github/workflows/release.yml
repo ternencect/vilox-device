@@ -21,10 +21,12 @@ jobs:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     # Apple silicon Mac with the toolchains the hosted image cannot provide:
     # DevEco Studio (Hvigor plus bundled Node) and the OpenHarmony SDK for the
-    # Harmony HAPs, Android SDK plus a Gradle executable for the Android
+    # Harmony HAPs, Android SDK plus separate Gradle installations for the
     # executor and the pinned scrcpy server, Xcode for the iOS test products,
     # and JDK, Go and Python 3 on PATH.
     runs-on: [self-hosted, macOS, ARM64, vilox-release]
+    env:
+      GOWORK: "off"
     defaults:
       run:
         shell: bash
@@ -51,8 +53,11 @@ jobs:
           test -d "$ANDROID_HOME/platform-tools"
           ls "$ANDROID_HOME"/build-tools/*/aapt >/dev/null
           GRADLE="${GRADLE:-$PWD/.toolchains/gradle-8.13/bin/gradle}"
+          SCRCPY_GRADLE="${SCRCPY_GRADLE:-$PWD/.toolchains/gradle-9.4.1/bin/gradle}"
           test -x "$GRADLE"
+          test -x "$SCRCPY_GRADLE"
           echo "GRADLE=$GRADLE" >> "$GITHUB_ENV"
+          echo "SCRCPY_GRADLE=$SCRCPY_GRADLE" >> "$GITHUB_ENV"
           test -x /Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw
           xcodebuild -version
           java -version 2>&1
@@ -79,8 +84,6 @@ jobs:
       - name: Restore tracked build leftovers
         run: git restore --source=HEAD --staged --worktree -- .
       - name: Gate
-        env:
-          GOWORK: "off"
         run: |
           set -euo pipefail
           python3 contracts/generate.py --check
@@ -91,14 +94,12 @@ jobs:
           go vet ./...
           go test ./...
       - name: Build pinned scrcpy server
-        # Fetches the pinned upstream source on first run and rebuilds the
-        # server artifact whose SHA-256 must match third_party/scrcpy/
-        # artifact.json.
+        # The build checks the reviewed source, toolchain and APK identity.
         run: |
           python3 third_party/scrcpy/build.py \
-            --gradle "$GRADLE" \
+            --gradle "$SCRCPY_GRADLE" \
             --android-sdk "$ANDROID_HOME"
-          git diff --exit-code -- third_party/scrcpy/artifact.json
+          git diff --exit-code HEAD -- third_party/scrcpy
       - name: Build native runtime payload
         run: |
           python3 packaging/runtime.py \

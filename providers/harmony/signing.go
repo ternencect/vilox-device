@@ -162,14 +162,13 @@ func harmonyDecryptDevEcoPassword(materialDir, encryptedHex string) (string, err
 	return string(plain), nil
 }
 
-// harmonySigningPassword resolves one configured password value: plaintext is
-// used as-is; the DevEco-encrypted hex form is decoded against the material
-// directory the config names. Short plaintext like "123456" is unambiguous
-// because encrypted values are always long hex.
-func harmonySigningPassword(value, materialDir string) (string, error) {
-	if len(value) < 32 || !isHexString(value) {
+// Vilox owns both plaintext passwords, including older long hex values.
+// Only developer-tool inputs use the DevEco format discriminator.
+func harmonySigningPassword(value string, config providers.HarmonySigningConfig) (string, error) {
+	if config.ViloxPasswords || len(value) < 32 || !isHexString(value) {
 		return value, nil
 	}
+	materialDir := config.MaterialDir
 	if materialDir == "" {
 		return "", errors.New("HARMONY_SIGNING_MATERIAL_INVALID")
 	}
@@ -669,11 +668,11 @@ func (p *Provider) signHAPsWithConfig(ctx context.Context, config providers.Harm
 	if err := validateSigningMaterialForBundle(ctx, java, tool, config, bundle, udid); err != nil {
 		return err
 	}
-	storePassword, err := harmonySigningPassword(config.StorePassword, config.MaterialDir)
+	storePassword, err := harmonySigningPassword(config.StorePassword, config)
 	if err != nil {
 		return err
 	}
-	keyPassword, err := harmonySigningPassword(config.KeyPassword, config.MaterialDir)
+	keyPassword, err := harmonySigningPassword(config.KeyPassword, config)
 	if err != nil {
 		return err
 	}

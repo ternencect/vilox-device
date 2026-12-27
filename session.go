@@ -76,8 +76,7 @@ func (s *Session) Close() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	err := s.runtime.Registry.Unbind(ctx, s.target.DeviceID)
-	err = errors.Join(err, s.runtime.Close(ctx), os.RemoveAll(s.root), s.lease.Close())
+	err := errors.Join(s.runtime.Close(ctx), os.RemoveAll(s.root), s.lease.Close())
 	s.lease = nil
 	return err
 }

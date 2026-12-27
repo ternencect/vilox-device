@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vilox-io/vilox-device/contracts"
 	"github.com/vilox-io/vilox-device/providers"
@@ -249,22 +250,17 @@ func TestConnectedNetworkDetailEntryUsesLabelFallback(t *testing.T) {
 }
 
 func TestConfigureProxyVisibilityTracksOwningCellNotCollapsedText(t *testing.T) {
-	collapsedCell := iosWithVisible(iosRoleNode("configure-cell", "cell", ""), false)
-	collapsedCell.Children = append(collapsedCell.Children,
-		iosWithVisible(iosRoleNode("configure-text", "generic", "配置代理"), true),
-		iosWithVisible(iosRoleNode("configure-value", "generic", "关闭"), true),
-	)
-	page := iosObservation(collapsedCell)
-	if selectorVisible(page, configureProxySelector()) {
-		t.Fatal("collapsed static text must not count as an actionable Configure Proxy row")
+	label := iosWithVisible(iosRoleNode("configure-text", "generic", "配置代理"), false)
+	label.Bounds = []int64{16, 48, 110, 76}
+	row := iosWithVisible(iosRoleNode("configure-cell", "cell", "", label), false)
+	cell, ok := configureProxyCell(iosObservation(row))
+	if !ok || !configureProxyLabelInside(cell) {
+		t.Fatal("rendered Configure Proxy row should be recognized by its geometry")
 	}
-	visibleCell := iosWithVisible(iosRoleNode("configure-cell", "cell", ""), true)
-	visibleCell.Children = append(visibleCell.Children,
-		iosWithVisible(iosRoleNode("configure-text", "generic", "配置代理"), true),
-		iosWithVisible(iosRoleNode("configure-value", "generic", "关闭"), true),
-	)
-	if !selectorVisible(iosObservation(visibleCell), configureProxySelector()) {
-		t.Fatal("visible Configure Proxy row was not recognized")
+	row.Bounds = []int64{0, 40, 390, 40}
+	cell, ok = configureProxyCell(iosObservation(row))
+	if !ok || configureProxyLabelInside(cell) {
+		t.Fatal("a label outside its collapsed row must not admit a tap")
 	}
 }
 
@@ -364,24 +360,18 @@ func TestReadProxyUIStateUsesRowCheckmarkShape(t *testing.T) {
 }
 
 func TestManualProxyWriteAllowedProtectsUserEndpoint(t *testing.T) {
-	desired := proxyUIState{Host: "192.0.2.10", Port: "9107"}
+	provider, device := proxyStateTestProvider(t)
+	desired := proxyUIState{Manual: true, Host: "192.0.2.10", Port: "9107"}
 	for name, current := range map[string]proxyUIState{
 		"different-host": {Host: "192.0.2.11", Port: "9107"},
 		"different-port": {Host: "192.0.2.10", Port: "9108"},
 		"partial-host":   {Host: "192.0.2.11"},
 		"partial-port":   {Port: "9108"},
+		"empty":          {},
 	} {
-		if manualProxyWriteAllowed(current, desired) {
+		current.Manual, current.ModeVisible, current.SSID = true, true, "test-network"
+		if err := provider.setOwnedProxyUIState(context.Background(), device.PlatformIdentityRef, current, desired, noProxyWrites(t)); err == nil {
 			t.Fatalf("%s must not be overwritten", name)
-		}
-	}
-	for name, current := range map[string]proxyUIState{
-		"empty":      {},
-		"exact-own":  {Host: "192.0.2.10", Port: "9107"},
-		"host-empty": {Port: ""},
-	} {
-		if !manualProxyWriteAllowed(current, desired) {
-			t.Fatalf("%s should be writable", name)
 		}
 	}
 }
@@ -400,11 +390,10 @@ func TestSplitIOSProxyAddress(t *testing.T) {
 
 func TestProxySelectorsUsePortableFilterShape(t *testing.T) {
 	for name, selector := range map[string]any{
-		"wifi":      wifiRowSelector(),
-		"configure": configureProxySelector(),
-		"manual":    manualProxySelector(),
-		"off":       offProxySelector(),
-		"save":      saveProxySelector(),
+		"wifi":   wifiRowSelector(),
+		"manual": manualProxySelector(),
+		"off":    offProxySelector(),
+		"save":   saveProxySelector(),
 	} {
 		encoded, err := json.Marshal(selector)
 		if err != nil {
@@ -417,18 +406,17 @@ func TestProxySelectorsUsePortableFilterShape(t *testing.T) {
 }
 
 func TestSettingsActParamsAreValidNativeActRequest(t *testing.T) {
-	params := map[string]any{
-		"protocolVersion":  contracts.NativeProtocolVersion,
-		"actionId":         "ios-proxy-open-wifi-1",
-		"sessionId":        "session-test",
-		"sequence":         "1",
-		"app":              settingsApp,
-		"target":           map[string]any{"selector": wifiRowSelector()},
-		"action":           map[string]any{"kind": "tap"},
-		"timeoutMs":        int64(10000),
-		"capture":          "none",
-		"followForeground": true,
+	cmd, err := settingsCommand(physicalProbeDevice(), func(string) (string, error) { return "1", nil },
+		"open-wifi", selectorTarget(wifiRowSelector()), map[string]any{"kind": "tap"}, nil, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
 	}
+	params := cmd.Params
+	if params["app"] != settingsApp || params["followForeground"] == true {
+		t.Fatal("Settings command must stay bound to Settings")
+	}
+	params["protocolVersion"], params["actionId"] = cmd.ProtocolVersion, cmd.RequestID
+	params["sessionId"], params["sequence"] = cmd.SessionID, cmd.Sequence
 	if err := contracts.Validate("NativeActRequest", params); err != nil {
 		t.Fatalf("settings tap request invalid: %v", err)
 	}
@@ -438,13 +426,7 @@ func TestSettingsActParamsAreValidNativeActRequest(t *testing.T) {
 	if err := contracts.Validate("NativeActRequest", params); err != nil {
 		t.Fatalf("settings type request invalid: %v", err)
 	}
-	params["target"] = nil
-	delete(params, "target")
-	params["action"] = map[string]any{"kind": "scrollUntil", "until": configureProxySelector(), "direction": "up", "maxSwipes": int64(6)}
 	delete(params, "verify")
-	if err := contracts.Validate("NativeActRequest", params); err != nil {
-		t.Fatalf("settings scroll request invalid: %v", err)
-	}
 	selected := true
 	cell := iosRoleNode("selected-network", "cell", "example-office-mobile")
 	cell.Selected = &selected

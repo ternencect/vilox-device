@@ -1,7 +1,6 @@
 package harmony
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,8 +11,6 @@ import (
 	"time"
 
 	"github.com/vilox-io/vilox-device/contracts"
-	"github.com/vilox-io/vilox-device/providers"
-	"github.com/vilox-io/vilox-device/proxyroute"
 )
 
 // HarmonyOS has no command that sets the WLAN proxy, so the system WLAN
@@ -32,26 +29,34 @@ func (p *Provider) SetDeviceProxy(ctx context.Context, d contracts.Device, addre
 		// Mac LAN address and the capture port directly.
 		return p.applyWLANProxy(ctx, d, host, port)
 	}
-	route, err := p.reverseRoute(ctx, d, port)
+	if d.Platform != "harmony" || d.DebugTarget == "" || strings.ContainsAny(d.DebugTarget, " \t\r\n") {
+		return errors.New("HARMONY_EXPLICIT_DEBUG_TARGET_REQUIRED")
+	}
+	node := "tcp:" + strconv.Itoa(port)
+	route := harmonyReverseRoute{target: d.DebugTarget, deviceNode: node, hostNode: node}
+	previous, owned := p.proxyRoute(d.DeviceID)
+	if owned && previous != route {
+		return errors.New("HARMONY_PROXY_RESTORE_PENDING")
+	}
+	created, err := p.publishReverse(ctx, route, owned)
 	if err != nil {
 		return err
 	}
-	if err := p.clearReverse(ctx, d, port); err != nil {
-		return err
-	}
-	if err := p.dispatchReverse(ctx, d, route); err != nil {
-		return err
-	}
-	p.setProxyPort(d.DeviceID, port)
+	p.proxyMu.Lock()
+	p.proxyRoutes[d.DeviceID] = route
+	p.proxyMu.Unlock()
 	// The device end of the reverse route is the loopback port, not the host
 	// LAN address: proxied traffic enters the route at 127.0.0.1:port and
 	// emerges at the host capture listener.
 	if err := p.applyWLANProxy(ctx, d, "127.0.0.1", port); err != nil {
+		if !created {
+			return err
+		}
 		// The reverse route was established above; undo it before returning the
 		// failure so capture.start does not leave a half-configured device.
 		clearCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		if clearErr := p.clearReverse(clearCtx, d, port); clearErr != nil {
+		if clearErr := p.clearReverse(clearCtx, d.DeviceID, route); clearErr != nil {
 			return errors.Join(err, clearErr)
 		}
 		return err
@@ -125,7 +130,8 @@ func (p *Provider) DeviceProxyPending(d contracts.Device, address string) (bool,
 	if err != nil {
 		return false, err
 	}
-	if d.Kind == "simulator" && host == "127.0.0.1" && p.proxyPort(d.DeviceID) == port {
+	route, owned := p.proxyRoute(d.DeviceID)
+	if d.Kind == "simulator" && host == "127.0.0.1" && owned && route.deviceNode == "tcp:"+strconv.Itoa(port) {
 		return true, nil
 	}
 	if d.Kind == "physical" {
@@ -180,76 +186,28 @@ func (p *Provider) ClearDeviceProxy(ctx context.Context, d contracts.Device) err
 	if d.Kind != "simulator" {
 		return restoreErr
 	}
-	port := p.proxyPort(d.DeviceID)
-	if port == 0 {
+	route, owned := p.proxyRoute(d.DeviceID)
+	if !owned {
 		return restoreErr
 	}
-	if err := p.clearReverse(context.WithoutCancel(ctx), d, port); err != nil {
-		return errors.Join(restoreErr, err)
-	}
-	return restoreErr
+	return errors.Join(restoreErr, p.clearReverse(restoreCtx, d.DeviceID, route))
 }
 
-type harmonyReverseRoute struct {
-	deviceNode string
-	hostNode   string
-}
-
-func (p *Provider) clearReverse(ctx context.Context, d contracts.Device, port int) error {
-	if d.Platform != "harmony" || d.DebugTarget == "" || strings.ContainsAny(d.DebugTarget, " \t\r\n") {
-		return errors.New("HARMONY_EXPLICIT_DEBUG_TARGET_REQUIRED")
-	}
-	node := "tcp:" + strconv.Itoa(port)
-	rows, err := p.proxyInventory(ctx, d.DebugTarget)
-	if err != nil {
-		return err
-	}
-	present, err := proxyroute.ReverseMatch(rows, d.DebugTarget, node, node)
-	if err != nil {
-		return err
-	}
-	if present {
-		raw, err := providers.Run(ctx, providers.Command{Tool: p.Tool, Args: []string{"-t", d.DebugTarget, "fport", "rm", node, node}, Timeout: 10 * time.Second})
-		if err != nil {
-			return err
-		}
-		if bytes.Contains(raw, []byte("[Fail]")) {
-			return errors.New("HARMONY_PROXY_REVERSE_REMOVE_FAILED")
-		}
-	}
-	p.forgetProxyPort(d.DeviceID, port)
-	return nil
-}
-
-func (p *Provider) reverseRoute(ctx context.Context, d contracts.Device, port int) (harmonyReverseRoute, error) {
-	if d.Platform != "harmony" || d.DebugTarget == "" || strings.ContainsAny(d.DebugTarget, " \t\r\n") {
-		return harmonyReverseRoute{}, errors.New("HARMONY_EXPLICIT_DEBUG_TARGET_REQUIRED")
-	}
-	node := "tcp:" + strconv.Itoa(port)
-	return harmonyReverseRoute{deviceNode: node, hostNode: node}, nil
-}
-
-func (p *Provider) dispatchReverse(ctx context.Context, d contracts.Device, route harmonyReverseRoute) error {
-	_, err := providers.Run(ctx, providers.Command{Tool: p.Tool, Args: []string{"-t", d.DebugTarget, "rport", route.deviceNode, route.hostNode}, Timeout: 10 * time.Second})
-	return err
-}
-
-func (p *Provider) setProxyPort(deviceID string, port int) {
-	p.proxyMu.Lock()
-	p.proxyPorts[deviceID] = port
-	p.proxyMu.Unlock()
-}
-
-func (p *Provider) proxyPort(deviceID string) int {
+func (p *Provider) proxyRoute(deviceID string) (harmonyReverseRoute, bool) {
 	p.proxyMu.Lock()
 	defer p.proxyMu.Unlock()
-	return p.proxyPorts[deviceID]
+	route, ok := p.proxyRoutes[deviceID]
+	return route, ok
 }
 
-func (p *Provider) forgetProxyPort(deviceID string, port int) {
+func (p *Provider) clearReverse(ctx context.Context, deviceID string, route harmonyReverseRoute) error {
+	if err := p.removeReverse(ctx, route); err != nil {
+		return err
+	}
 	p.proxyMu.Lock()
-	if p.proxyPorts[deviceID] == port {
-		delete(p.proxyPorts, deviceID)
+	if p.proxyRoutes[deviceID] == route {
+		delete(p.proxyRoutes, deviceID)
 	}
 	p.proxyMu.Unlock()
+	return nil
 }

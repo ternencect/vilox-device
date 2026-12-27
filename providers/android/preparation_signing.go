@@ -227,8 +227,8 @@ func (p *Provider) prepareSigning(ctx context.Context, r contracts.PreparationRe
 // apksigner read is an inventory/read failure rather than an ownership answer:
 // callers only map an actually read digest onto their own accept/reject
 // decision.
-func (p *Provider) installedAPKSignatureDigest(ctx context.Context, transport *lifecycleTransport, packageID, destination string) (string, error) {
-	paths, err := transport.shell(ctx, []string{"pm", "path", packageID})
+func (p *Provider) installedAPKSignatureDigest(ctx context.Context, transport *lifecycleTransport, user, packageID, destination string) (string, error) {
+	paths, err := transport.shell(ctx, []string{"pm", "path", "--user", user, packageID})
 	if err != nil {
 		return "", err
 	}
@@ -276,7 +276,7 @@ func (p *Provider) installedAPKSignatureDigest(ctx context.Context, transport *l
 
 func (p *Provider) verifyInstalledSignature(ctx context.Context, transport *lifecycleTransport, r contracts.PreparationRecord, expected string) error {
 	pulled := filepath.Join(providers.PreparationDir(p.Registry, r), "installed.apk")
-	digest, err := p.installedAPKSignatureDigest(ctx, transport, "dev.vilox.mobile", pulled)
+	digest, err := p.installedAPKSignatureDigest(ctx, transport, providers.BindingString(r, "androidUserId"), "dev.vilox.mobile", pulled)
 	if err != nil {
 		return err
 	}

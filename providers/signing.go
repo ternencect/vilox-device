@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -46,6 +47,10 @@ type HarmonySigningConfig struct {
 	Profile       string `json:"profile"`
 	SignAlg       string `json:"signAlg"`
 	MaterialDir   string `json:"materialDir"`
+
+	// Only the shared loader can select Vilox's plaintext password format.
+	// Dedicated imports always use the DevEco input rules.
+	ViloxPasswords bool `json:"-"`
 }
 
 const harmonyExecutorBundle = "dev.vilox.mobile"
@@ -55,7 +60,8 @@ func loadSharedHarmonySigningConfig(bundle string) (HarmonySigningConfig, error)
 	var document struct {
 		Harmony struct {
 			HarmonySigningConfig
-			Profiles map[string]string `json:"profiles"`
+			Profiles       map[string]string `json:"profiles"`
+			PasswordSource string            `json:"passwordSource"`
 		} `json:"harmony"`
 	}
 	if err := deviceSigningDocument(&document); errors.Is(err, os.ErrNotExist) {
@@ -68,7 +74,40 @@ func loadSharedHarmonySigningConfig(bundle string) (HarmonySigningConfig, error)
 	if config.Profile == "" && bundle != harmonyExecutorBundle {
 		return HarmonySigningConfig{}, errors.New("HARMONY_SIGNING_PROFILE_NOT_CONFIGURED")
 	}
-	return validateHarmonySigningMaterial(&config)
+	config, err := validateHarmonySigningMaterial(&config)
+	if err != nil {
+		return HarmonySigningConfig{}, err
+	}
+	switch document.Harmony.PasswordSource {
+	case "vilox":
+		config.ViloxPasswords = true
+	case "":
+		config.ViloxPasswords = legacyViloxStore(config.StoreFile)
+	}
+	return config, nil
+}
+
+var legacyHarmonyAccount = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// Before passwordSource, sign-setup wrote exactly one flat store per
+// account. Check the normalized local path and exclude redirected files.
+func legacyViloxStore(store string) bool {
+	home, err := userHome()
+	if err != nil {
+		return false
+	}
+	root := filepath.Join(home, ".vilox", "harmony-signing")
+	dir := filepath.Dir(store)
+	if filepath.Dir(dir) != root || filepath.Base(store) != "vilox-debug.p12" || !legacyHarmonyAccount.MatchString(filepath.Base(dir)) {
+		return false
+	}
+	for _, path := range []string{filepath.Dir(root), root, dir, store} {
+		info, err := os.Lstat(path)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func LoadHarmonyExecutorSigningConfig() (HarmonySigningConfig, error) {

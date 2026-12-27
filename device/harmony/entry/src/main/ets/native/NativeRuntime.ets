@@ -13,8 +13,8 @@ import { runtimeBootIdentity } from './RuntimeBoot';
 import { EditorLayoutReader } from './EditorLayout';
 import { UiTestLease, UiTestLaneTimeout } from './UiTestLane';
 
-// Owns one execution session and one SDK lane for its entire lifetime. HTTP
-// connections own no mutable UI state and cannot turn EOF into cancellation.
+// Owns one execution session and one SDK lane for its entire lifetime.
+// A connection-bound act can close only its own task admission.
 export class NativeRuntime {
   private session: ExecutionSession;
   private executor: NativeExecutor;
@@ -95,13 +95,14 @@ export class NativeRuntime {
     return { actionId: request.actionId, sessionId: request.sessionId, effect: 'not_applied', failure: failure,
       timing: { resolve: 0, wait: 0, act: 0, verify: 0 } };
   }
-  async act(request: NativeActRequest): Promise<NativeActResult> {
+  async act(request: NativeActRequest, cancelled?: () => boolean): Promise<NativeActResult> {
     let task: ExecutionTask;
     try {
       const params: Record<string, Object> = {};
       const command: NativeCommand = { protocolVersion: request.protocolVersion, requestId: request.actionId,
         sessionId: request.sessionId, sequence: request.sequence, timeoutMs: request.timeoutMs, operation: 'act', params: params };
       task = this.session.begin(command);
+      task.cancelled = cancelled;
       task.deadline = actNow() + request.timeoutMs;
     } catch (error) {
       const code = error instanceof ExecutionAdmissionFailure ? error.code : '';

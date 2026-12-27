@@ -269,11 +269,7 @@ func (p *Provider) withWiFiProxyEditor(ctx context.Context, device contracts.Dev
 	// completion guard the very next observe can still see the detail page.
 	// Wait for the editor's 保存 button — that button exists only inside the
 	// editor and only there replaces the detail page's 编辑.
-	openVerify := map[string]any{"kind": "appears", "selector": map[string]any{"kind": "or", "locators": []any{
-		map[string]any{"role": "button", "text": "保存"},
-		map[string]any{"role": "button", "text": "存储"},
-		map[string]any{"role": "button", "text": "Save"},
-	}}}
+	openVerify := map[string]any{"kind": "appears", "selector": saveProxySelector()}
 	if err := p.actSettingsAtPoint(ctx, device, nextSequence, "open-configure-proxy", configurePoint, map[string]any{"kind": "tap"}, openVerify, 10*time.Second); err != nil {
 		return err
 	}
@@ -333,7 +329,9 @@ func (p *Provider) setOwnedProxyUIState(ctx context.Context, identity string, cu
 		}
 		if proxyStateMatchesCurrent(state, current) {
 			if proxyEndpointMatches(current, desired.Host, desired.Port) {
-				return nil
+				// An older session could have saved a manual original with missing values.
+				_, err := state.originalProxy()
+				return err
 			}
 			return errors.New("IOS_PROXY_USER_CONFIGURATION_PRESENT")
 		}
@@ -345,22 +343,24 @@ func (p *Provider) setOwnedProxyUIState(ctx context.Context, identity string, cu
 			return err
 		}
 	}
+	// Never claim or replace a user's manual endpoint, including a partially
+	// observed one. A matching configuration needs no write or ownership.
 	if current.Manual && proxyEndpointMatches(current, desired.Host, desired.Port) {
 		return nil
 	}
-	if !manualProxyWriteAllowed(current, desired) {
+	if current.Manual || current.Host != "" || current.Port != "" {
 		return errors.New("IOS_PROXY_USER_CONFIGURATION_PRESENT")
 	}
 	original := deviceProxyState{
 		SSID:         current.SSID,
-		OriginalMode: "manual",
-		OriginalHost: current.Host,
-		OriginalPort: current.Port,
+		OriginalMode: "off",
 		WrittenHost:  desired.Host,
 		WrittenPort:  desired.Port,
 	}
-	if current.Off {
-		original.OriginalMode = "off"
+	if !hadState {
+		if err := checkProxySnapshot(original, current); err != nil {
+			return err
+		}
 	}
 	desired.SSID = current.SSID
 	save, err := editor.prepare(ctx, desired)
@@ -432,15 +432,6 @@ func (p *Provider) restoreProxy(ctx context.Context, identity string, state devi
 	return p.deleteProxyState(identity, state.SSID)
 }
 
-// manualProxyWriteAllowed protects a pre-existing manual endpoint. Any nonempty
-// host or port belongs to the user until the complete pair exactly matches the
-// capture address Vilox is being asked to write. Checking only the host would
-// overwrite a same-host/different-port configuration; checking only complete
-// pairs would overwrite a partially filled form.
-func manualProxyWriteAllowed(current, desired proxyUIState) bool {
-	return current.Host == "" && current.Port == "" || current.Host == desired.Host && current.Port == desired.Port
-}
-
 func (p *Provider) activateSettings(ctx context.Context, device contracts.Device, nextSequence func(string) (string, error)) error {
 	sequence, err := nextSequence(device.DeviceID)
 	if err != nil {
@@ -492,7 +483,7 @@ func (p *Provider) observeSettings(ctx context.Context, device contracts.Device)
 	if page.AppContext != settingsApp {
 		return page, errors.New("IOS_SETTINGS_NOT_FOREGROUND")
 	}
-	if page.TreeComplete != nil && !*page.TreeComplete {
+	if page.TreeComplete == nil || !*page.TreeComplete {
 		return page, errors.New("IOS_SETTINGS_TREE_INCOMPLETE")
 	}
 	return page, nil
@@ -573,11 +564,10 @@ func settingsCommand(device contracts.Device, nextSequence func(string) (string,
 		return contracts.NativeCommand{}, err
 	}
 	params := map[string]any{
-		"app":              settingsApp,
-		"action":           action,
-		"timeoutMs":        timeout.Milliseconds(),
-		"capture":          "none",
-		"followForeground": true,
+		"app":       settingsApp,
+		"action":    action,
+		"timeoutMs": timeout.Milliseconds(),
+		"capture":   "none",
 	}
 	if target != nil {
 		params["target"] = target
@@ -624,34 +614,6 @@ func textFilterSelector(role, zh, en string) any {
 	}}
 }
 
-func textOrIDSelector(id, role, zh, en string) any {
-	locators := []any{}
-	if id != "" {
-		locators = append(locators, map[string]any{"id": id, "enabled": true})
-	}
-	locators = append(locators,
-		map[string]any{"role": role, "text": zh, "enabled": true},
-		map[string]any{"role": role, "text": en, "enabled": true},
-	)
-	return map[string]any{"kind": "or", "locators": locators}
-}
-
-func exactTextSelector(role, zh, en string) any {
-	return map[string]any{"kind": "or", "locators": []any{
-		map[string]any{"role": role, "text": zh, "enabled": true},
-		map[string]any{"role": role, "text": en, "enabled": true},
-	}}
-}
-
-func actionableTextSelector(zh, en string) any {
-	return map[string]any{"kind": "or", "locators": []any{
-		exactTextSelector("cell", zh, en),
-		exactTextSelector("button", zh, en),
-		exactTextSelector("staticText", zh, en),
-		exactTextSelector("generic", zh, en),
-	}}
-}
-
 func wifiRowSelector() any {
 	// The Settings root exposes Wi-Fi as a stable button id. Do not fall back to
 	// a broad cell/hasText query here: inside the Wi-Fi list every network row
@@ -660,25 +622,11 @@ func wifiRowSelector() any {
 	return map[string]any{"id": "com.apple.settings.wifi", "enabled": true}
 }
 
-func cellTextFilterSelector(zh, en string) any {
-	return map[string]any{"kind": "or", "locators": []any{
-		map[string]any{"kind": "filter", "locator": map[string]any{"role": "cell", "enabled": true}, "hasText": zh},
-		map[string]any{"kind": "filter", "locator": map[string]any{"role": "cell", "enabled": true}, "hasText": en},
-	}}
-}
-
 func actionableRowSelector(zh, en string) any {
 	return map[string]any{"kind": "or", "locators": []any{
-		cellTextFilterSelector(zh, en),
+		textFilterSelector("cell", zh, en),
 		textFilterSelector("button", zh, en),
 	}}
-}
-
-func configureProxySelector() any {
-	// The row is the tap target. Its static text can remain readable while the
-	// cell is virtualized below the viewport, so intentionally do not match the
-	// static text here.
-	return cellTextFilterSelector("配置代理", "Configure Proxy")
 }
 
 func manualProxySelector() any {
@@ -725,7 +673,7 @@ func editableFieldSelector(zh, en string) any {
 	// the text field itself; the static label is a sibling inside the same cell.
 	// Prefer that structural row, with direct label/placeholder as a fallback for
 	// versions that annotate the field.
-	row := cellTextFilterSelector(zh, en)
+	row := textFilterSelector("cell", zh, en)
 	return map[string]any{"kind": "or", "locators": []any{
 		map[string]any{"kind": "descendant", "ancestor": row, "locator": map[string]any{"editable": true, "enabled": true}},
 		map[string]any{"kind": "and", "locators": []any{map[string]any{"editable": true}, map[string]any{"placeholder": zh}}},
@@ -1233,69 +1181,6 @@ func childVisibleText(node contracts.UINode, values ...string) bool {
 		}
 	}
 	return false
-}
-
-func selectorVisible(page providers.RawObservation, selector any) bool {
-	objects, ok := selector.(map[string]any)
-	if !ok {
-		return false
-	}
-	if objects["kind"] == "or" {
-		locators, _ := objects["locators"].([]any)
-		for _, locator := range locators {
-			if child, ok := locator.(map[string]any); ok && selectorVisible(page, child) {
-				return true
-			}
-		}
-		return false
-	}
-	if objects["kind"] == "and" {
-		locators, _ := objects["locators"].([]any)
-		if len(locators) == 0 {
-			return false
-		}
-		for _, locator := range locators {
-			child, ok := locator.(map[string]any)
-			if !ok || !selectorVisible(page, child) {
-				return false
-			}
-		}
-		return true
-	}
-	if objects["kind"] == "filter" {
-		locator, ok := objects["locator"].(map[string]any)
-		if !ok {
-			return false
-		}
-		hasText, _ := objects["hasText"].(string)
-		return anyNode(page, func(node contracts.UINode) bool {
-			return simpleSelectorMatches(node, locator) && (hasText == "" || nodeSubtreeMatchesText(node, hasText))
-		})
-	}
-	return anyNode(page, func(node contracts.UINode) bool {
-		return simpleSelectorMatches(node, objects)
-	})
-}
-
-func simpleSelectorMatches(node contracts.UINode, selector map[string]any) bool {
-	if !nodeVisible(node) {
-		return false
-	}
-	if enabled, ok := selector["enabled"].(bool); ok && node.Enabled != enabled {
-		return false
-	}
-	if role, ok := selector["role"].(string); ok {
-		if node.Role == nil || *node.Role != role {
-			return false
-		}
-	}
-	if id, ok := selector["id"].(string); ok && node.ID != id {
-		return false
-	}
-	if text, ok := selector["text"].(string); ok && node.Text != text {
-		return false
-	}
-	return true
 }
 
 func readProxyUIState(page providers.RawObservation) (proxyUIState, bool) {

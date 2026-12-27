@@ -786,11 +786,19 @@ typedef NS_ENUM(NSUInteger, ViloxHierarchyProjection) {
     ViloxHierarchyReadiness,
 };
 
+// A leaf at the AX depth limit is indistinguishable from a cut subtree.
+// Scoped visibility reads borrow their structure from the standard tree.
+typedef struct {
+    NSUInteger limit;
+    BOOL complete;
+} ViloxHierarchyCoverage;
+
 static BOOL ViloxMaterializeHierarchy(id<XCUIElementSnapshot> snapshot, NSDictionary *visibility, CGRect layoutViewport, NSUInteger depth,
-                                      ViloxHierarchyProjection projection,
+                                      ViloxHierarchyProjection projection, ViloxHierarchyCoverage *coverage,
                                       NSMutableArray *facts, NSMutableArray *snapshots, NSMutableArray *children,
                                       NSHashTable *ancestors, NSSet<NSString *> *fields, NSError **error) {
     if (depth >= 100 || facts.count >= 10000) return ViloxCaptureReject(error, @"XCTest snapshot hierarchy exceeds budget");
+    if (coverage && depth >= coverage->limit) coverage->complete = NO;
     if ([ancestors containsObject:snapshot]) return ViloxCaptureReject(error, @"XCTest snapshot hierarchy contains a cycle");
     NSDictionary *node = ViloxSnapshotFacts(snapshot, visibility, layoutViewport, projection != ViloxHierarchyReadiness, fields, error);
     if (!node) return NO;
@@ -808,7 +816,7 @@ static BOOL ViloxMaterializeHierarchy(id<XCUIElementSnapshot> snapshot, NSDictio
     for (id<XCUIElementSnapshot> child in nativeChildren) {
         NSUInteger childIndex = facts.count;
         [childIndices addObject:@(childIndex)];
-        if (!ViloxMaterializeHierarchy(child, visibility, layoutViewport, depth + 1, projection, facts, snapshots, children, ancestors, fields, error)) return NO;
+        if (!ViloxMaterializeHierarchy(child, visibility, layoutViewport, depth + 1, projection, coverage, facts, snapshots, children, ancestors, fields, error)) return NO;
         [childIdentities addObject:facts[childIndex][@"identity"]];
     }
     NSMutableDictionary *complete = [node mutableCopy];
@@ -821,14 +829,14 @@ static BOOL ViloxMaterializeHierarchy(id<XCUIElementSnapshot> snapshot, NSDictio
 }
 
 static NSArray<NSDictionary *> *ViloxCaptureFacts(id<XCUIElementSnapshot> root, NSDictionary *visibility,
-                                                 ViloxHierarchyProjection projection,
+                                                 ViloxHierarchyProjection projection, ViloxHierarchyCoverage *coverage,
                                                  NSMutableArray *snapshots, NSMutableArray *children,
                                                  NSSet<NSString *> *fields, NSError **error) {
     @try {
         NSMutableArray *facts = [NSMutableArray new];
         NSHashTable *ancestors = [NSHashTable hashTableWithOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality];
         CGRect layoutViewport = visibility ? CGRectNull : root.frame;
-        if (!ViloxMaterializeHierarchy(root, visibility, layoutViewport, 0, projection, facts, snapshots, children, ancestors, fields, error)) return nil;
+        if (!ViloxMaterializeHierarchy(root, visibility, layoutViewport, 0, projection, coverage, facts, snapshots, children, ancestors, fields, error)) return nil;
         NSDictionary *counts = ViloxIdentityCounts(facts);
         for (NSDictionary *node in facts) {
             if (!ViloxEditableType([node[@"type"] unsignedIntegerValue]) || !ViloxWantsField(fields, @"text")) continue;
@@ -969,11 +977,22 @@ static NSDictionary *ViloxCandidateVisibilityAttributes(NSSet<NSString *> *field
     }
 }
 
+// Parent-to-child traversal keeps AX from publishing zero-frame subtree
+// placeholders on deep pages. Use the same limits on both snapshot channels.
+static NSDictionary *ViloxHierarchyParameters(NSDictionary *defaults, NSUInteger maxDepth) {
+    NSMutableDictionary *parameters = [defaults mutableCopy];
+    parameters[@"maxDepth"] = @(maxDepth);
+    parameters[@"maxChildren"] = @10000;
+    parameters[@"maxArrayCount"] = @10000;
+    parameters[@"traverseFromParentsToChildren"] = @YES;
+    return parameters;
+}
+
 // XCUIApplication already exposes its native process root. The SDK's private
 // snapshotWithError first resolves the application query, then makes this same
 // full standard-attribute request. Root selection is redundant for an explicit
 // application; retain the full request and its ordinary timeout controls.
-static id<XCUIElementSnapshot> ViloxStandardApplicationSnapshot(XCUIApplication *app, XCUIElementQuery *query, NSError **error) {
+static id<XCUIElementSnapshot> ViloxStandardApplicationSnapshot(XCUIApplication *app, XCUIElementQuery *query, NSUInteger depth, NSError **error) {
     @try {
         Class snapshotClass = NSClassFromString(@"XCElementSnapshot");
         Class timeoutClass = NSClassFromString(@"XCTTimeoutControls");
@@ -1016,7 +1035,7 @@ static id<XCUIElementSnapshot> ViloxStandardApplicationSnapshot(XCUIApplication 
         }
         NSError *nativeError = nil;
         id<XCUIElementSnapshot> snapshot = [query snapshotForElement:rootElement attributes:attributes.allObjects
-            parameters:nil timeoutControls:timeoutControls error:&nativeError];
+            parameters:ViloxHierarchyParameters(@{}, depth) timeoutControls:timeoutControls error:&nativeError];
         if (!snapshot) {
             ViloxCaptureRejectSnapshot(error, @"XCTest standard application snapshot unavailable", nativeError);
         }
@@ -1253,12 +1272,7 @@ static id<XCUIElementSnapshot> ViloxVisibleSnapshot(id rootElement, NSDictionary
     stage = @"XCTest visibility snapshot default-parameters exception";
     NSDictionary *defaults = [client defaultParameters];
     if (![defaults isKindOfClass:NSDictionary.class]) { ViloxCaptureReject(error, @"XCTest visibility snapshot default parameters invalid"); return nil; }
-    NSMutableDictionary *parameters = [defaults mutableCopy];
-    parameters[@"maxDepth"] = @(maxDepth); parameters[@"maxChildren"] = @10000; parameters[@"maxArrayCount"] = @10000;
-    // Without parent-to-child traversal the AX server can answer large or
-    // deeply nested trees with subtree placeholders whose frames never
-    // resolve, leaving text intact while geometry collapses to zero.
-    parameters[@"traverseFromParentsToChildren"] = @YES;
+    NSDictionary *parameters = ViloxHierarchyParameters(defaults, maxDepth);
     stage = @"XCTest visibility snapshot request exception";
     NSError *nativeError = nil;
     id result = [client requestSnapshotForElement:rootElement attributes:attributes[@"names"] parameters:parameters error:&nativeError];
@@ -1275,19 +1289,15 @@ static id<XCUIElementSnapshot> ViloxVisibleSnapshot(id rootElement, NSDictionary
     }
 }
 
-// The AX server answers one request with at most maxDepth node levels below
-// its root. A large App hierarchy can exceed any fixed depth no matter how
-// generous the constant is, so deep capture re-roots the same bounded request
-// at each depth-capped leaf instead of raising the constant without bound.
 static id<XCUIElementSnapshot> ViloxVisibleSnapshotRequest(id rootElement, NSDictionary *attributes, NSUInteger maxDepth, NSError **error) {
     NSString *stage = @"XCTest visibility snapshot request exception";
     @try {
         id client = [(id)XCUIDevice.sharedDevice accessibilityInterface];
-        NSMutableDictionary *parameters = [[client defaultParameters] mutableCopy];
-        parameters[@"maxDepth"] = @(maxDepth);
-        parameters[@"maxChildren"] = @10000;
-        parameters[@"maxArrayCount"] = @10000;
-        parameters[@"traverseFromParentsToChildren"] = @YES;
+        NSDictionary *defaults = [client defaultParameters];
+        if (![defaults isKindOfClass:NSDictionary.class]) {
+            ViloxCaptureReject(error, @"XCTest visibility snapshot default parameters invalid"); return nil;
+        }
+        NSDictionary *parameters = ViloxHierarchyParameters(defaults, maxDepth);
         NSError *nativeError = nil;
         id result = [client requestSnapshotForElement:rootElement attributes:attributes[@"names"] parameters:parameters error:&nativeError];
         if (!result) {
@@ -1311,16 +1321,12 @@ static id<XCUIElementSnapshot> ViloxVisibleSnapshotRequest(id rootElement, NSDic
     }
 }
 
-// Deep capture accepts the deepest hierarchy the AX server will answer at
-// or below the requested depth. The walk itself owns frontier expansion: a
-// leaf on the accepted depth cap is re-read through this same channel while
-// it is materialized, so consumers see one continuous frozen hierarchy.
-// Shallow targeted re-reads keep the exact requested depth: their consumers
-// compare structure against the frozen capture, so silently returning a
-// different shape would corrupt those checks.
+// Only published hierarchies can represent a reduced read as incomplete.
+// A target guard or scoped comparison needs the exact requested shape.
 static const NSUInteger ViloxVisibleSnapshotDepthLadder[] = {56, 40, 24, 12};
 
-static id<XCUIElementSnapshot> ViloxVisibleSnapshotDeep(id rootElement, NSDictionary *attributes, id source, id app, NSUInteger maxDepth, NSError **error) {
+static id<XCUIElementSnapshot> ViloxVisibleSnapshotDeep(id rootElement, NSDictionary *attributes, id source, id app,
+                                                       NSUInteger maxDepth, ViloxHierarchyCoverage *coverage, NSError **error) {
     id client = [(id)XCUIDevice.sharedDevice accessibilityInterface];
     if (!attributes || !ViloxRequires(client, @[@"defaultParameters", @"requestSnapshotForElement:attributes:parameters:error:"]) || !rootElement) {
         ViloxCaptureReject(error, @"XCTest visibility snapshot client primitive unavailable");
@@ -1351,6 +1357,8 @@ static id<XCUIElementSnapshot> ViloxVisibleSnapshotDeep(id rootElement, NSDictio
         return nil;
     }
     if (!ViloxAttachSnapshotAttributeDataSource(root, rootElement, source, app, error)) return nil;
+    coverage->limit = acceptedDepth;
+    coverage->complete = acceptedDepth == maxDepth;
     if (acceptedDepth < maxDepth) {
         NSLog(@"Vilox native diagnostic: event=visibility_snapshot requestId=%@ accepted_depth=%lu requested_depth=%lu",
             NSThread.currentThread.threadDictionary[@"ViloxExecutionTrace"] ?: @"",
@@ -1524,7 +1532,7 @@ static BOOL ViloxAlertActionOwnsHit(id<XCUIElementSnapshot> target, id<XCUIEleme
         [alertFacts[@"type"] unsignedIntegerValue] != XCUIElementTypeAlert ||
         ![alertFacts[@"enabled"] boolValue] || ![alertFacts[@"visible"] boolValue])
         return ViloxCaptureReject(error, @"XCTest Alert action container is no longer available");
-    id<XCUIElementSnapshot> currentTarget = ViloxVisibleSnapshotDeep(targetElement, visibility, source, app, 100, error);
+    id<XCUIElementSnapshot> currentTarget = ViloxVisibleSnapshot(targetElement, visibility, source, app, 100, error);
     if (!currentTarget) return NO;
     // Reuse the capture materializer and its depth/node/object-cycle budget.
     // Every subtree separately rejects AX aliases; overlapping reads may only
@@ -1543,7 +1551,7 @@ static BOOL ViloxAlertActionOwnsHit(id<XCUIElementSnapshot> target, id<XCUIEleme
     };
     for (id<XCUIElementSnapshot> subtree in @[currentTarget, hitSnapshot]) {
         NSMutableArray *snapshots = [NSMutableArray new], *children = [NSMutableArray new];
-        NSArray<NSDictionary *> *facts = ViloxCaptureFacts(subtree, visibility, ViloxHierarchyReadiness,
+        NSArray<NSDictionary *> *facts = ViloxCaptureFacts(subtree, visibility, ViloxHierarchyReadiness, NULL,
             snapshots, children, fields, error);
         if (!facts) return NO;
         NSUInteger buttonCount = 0, otherCount = 0, textCount = 0, otherControlCount = 0;
@@ -1925,7 +1933,6 @@ typedef NS_ENUM(NSUInteger, ViloxActivationHitTestStage) {
     ViloxActivationHitError,
     ViloxActivationHitIdentity,
     ViloxActivationOwnershipTree,
-    ViloxActivationTargetMissing,
     ViloxActivationTargetAlias,
     ViloxActivationHitMissing,
     ViloxActivationHitAlias,
@@ -1938,7 +1945,7 @@ typedef NS_ENUM(NSUInteger, ViloxActivationHitTestStage) {
 
 static NSNumber *ViloxActivationHitTestReject(NSError **error, ViloxActivationHitTestStage stage, NSError *nativeFailure) {
     static NSString * const names[] = {@"geometry", @"target", @"primitive", @"hit_error", @"hit_identity", @"ownership_tree",
-        @"target_missing", @"target_alias", @"hit_missing", @"hit_alias", @"hit_ancestor", @"hit_descendant", @"switch_part", @"geometry_changed", @"exception"};
+        @"target_alias", @"hit_missing", @"hit_alias", @"hit_ancestor", @"hit_descendant", @"switch_part", @"geometry_changed", @"exception"};
     NSString *name = names[stage];
     NSError *failure = nativeFailure.userInfo[ViloxCaptureStageKey] ? nativeFailure : (error ? *error : nil);
     // CaptureReject is the sole producer of this private provenance key. Its
@@ -1980,7 +1987,7 @@ static NSDictionary *ViloxSerializeCaptureNode(NSDictionary *facts, NSArray *chi
     // this direction has more content. Custom/unknown types stay unclaimed.
     if (type == XCUIElementTypeScrollView || type == XCUIElementTypeTable || type == XCUIElementTypeCollectionView)
         node[@"scrollable"] = @YES;
-    if (type == XCUIElementTypeSwitch && [value isKindOfClass:NSString.class] &&
+    if (type == XCUIElementTypeSwitch && ![facts[@"truncated"] boolValue] && [value isKindOfClass:NSString.class] &&
         ([(NSString *)value isEqualToString:@"0"] || [(NSString *)value isEqualToString:@"1"])) {
         node[@"checked"] = @([(NSString *)value isEqualToString:@"1"]);
     }
@@ -2168,9 +2175,9 @@ static NSDictionary *ViloxScrollVisibility(XCUIApplication *app, XCUIElementQuer
     for (NSDictionary *read in roots) {
         if (current && !current(error)) return nil;
         NSUInteger index = [read[@"index"] unsignedIntegerValue], depth = [read[@"depth"] unsignedIntegerValue];
-        id<XCUIElementSnapshot> root = ViloxVisibleSnapshotDeep(elements[index], visibility, source, app, depth, error);
+        id<XCUIElementSnapshot> root = ViloxVisibleSnapshot(elements[index], visibility, source, app, depth, error);
         NSMutableArray *parts = [NSMutableArray new], *partChildren = [NSMutableArray new];
-        NSArray *facts = root ? ViloxCaptureFacts(root, visibility, ViloxHierarchyReadiness, parts, partChildren,
+        NSArray *facts = root ? ViloxCaptureFacts(root, visibility, ViloxHierarchyReadiness, NULL, parts, partChildren,
             fields, error) : nil;
         if (!facts) return nil;
         if (![facts[0][@"identity"] isEqual:before[index][@"identity"]]) {
@@ -2381,13 +2388,13 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
     }];
 }
 
-+ (BOOL)springboardAlertPresent {
++ (NSNumber *)springboardAlertPresentWithError:(NSError **)error {
     @try {
         XCUIApplication *springboard = [[XCUIApplication alloc] initWithBundleIdentifier:@"com.apple.springboard"];
-        return springboard.alerts.count > 0;
+        return @((BOOL)(springboard.alerts.count > 0));
     } @catch (NSException *exception) {
-        // An unreadable alert inventory is not evidence that an alert exists.
-        return NO;
+        if (error) *error = ViloxEventError(@"XCTest system alert inventory unavailable");
+        return nil;
     }
 }
 
@@ -2473,6 +2480,7 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
                        bindingIndices:(NSIndexSet *(^)(NSDictionary *, NSError **))bindingIndices
                        visibilityPlan:(NSDictionary *(^)(NSDictionary *, NSError **))visibilityPlan
                               current:(BOOL (^)(NSError **))current error:(NSError **)error {
+    BOOL wantsHitPoints = [fields containsObject:@"clickable"];
     BOOL includeVisibility = [fields containsObject:@"visible"] || [fields containsObject:@"keyboardVisible"];
     BOOL wantsText = [fields containsObject:@"text"];
     BOOL targeted = matchingIndices != nil;
@@ -2487,7 +2495,7 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
             return nil;
         }
         if (targeted && (bindTargets || !includeVisibility || wantsText ||
-                         [fields containsObject:@"keyboardVisible"] || [fields containsObject:@"clickable"])) {
+                         [fields containsObject:@"keyboardVisible"] || wantsHitPoints)) {
             ViloxCaptureReject(error, @"XCTest candidate targeted read plan invalid"); return nil;
         }
         ViloxCapturePhase(&timing, "candidate-context-before");
@@ -2514,6 +2522,7 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
         NSMutableDictionary *hitPoints = [NSMutableDictionary new], *activationCandidates = [NSMutableDictionary new];
         BOOL keyboardVisible = NO;
         NSUInteger keyboardCount = 0;
+        ViloxHierarchyCoverage coverage = {.limit = 100, .complete = foreground};
         NSDictionary *scopedVisibility = nil;
         if (foreground) {
             NSMutableArray *snapshots = [NSMutableArray new], *children = [NSMutableArray new];
@@ -2522,15 +2531,15 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
             NSMutableIndexSet *selected = [NSMutableIndexSet new];
             NSMutableArray *selectedElements = [NSMutableArray new];
             id<XCUIElementSnapshot> standard = nil;
-            if (!includeVisibility || targeted || visibilityPlan) {
+            if ((!includeVisibility && !wantsHitPoints) || targeted || (visibilityPlan && !wantsHitPoints)) {
                 ViloxCapturePhase(&timing, "candidate-standard-request");
                 if (current && !current(error)) return nil;
-                standard = ViloxStandardApplicationSnapshot(app, query, error);
+                standard = ViloxStandardApplicationSnapshot(app, query, coverage.limit, error);
                 ViloxCapturePhase(&timing, "candidate-standard-materialize");
                 geometry = standard ? ViloxSampleRootGeometry(standard, orientation, error) : nil;
                 if (!geometry) return nil;
                 if (targeted) {
-                    plannedFacts = ViloxCaptureFacts(standard, nil, ViloxHierarchyReadiness,
+                    plannedFacts = ViloxCaptureFacts(standard, nil, ViloxHierarchyReadiness, &coverage,
                         snapshots, children, fields, error);
                     if (!plannedFacts) return nil;
                     queries = matchingIndices(ViloxCandidatePlanInput(plannedFacts, children, geometry), error);
@@ -2561,9 +2570,9 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
                         (unsigned long)queries.count, (unsigned long)selected.count);
                 }
             }
-            if (visibilityPlan && includeVisibility && bindingIndices && ![fields containsObject:@"clickable"]) {
+            if (visibilityPlan && includeVisibility && bindingIndices && !wantsHitPoints) {
                 NSMutableArray *standardSnapshots = [NSMutableArray new], *standardChildren = [NSMutableArray new];
-                NSArray *standardFacts = ViloxCaptureFacts(standard, nil, ViloxHierarchyReadiness,
+                NSArray *standardFacts = ViloxCaptureFacts(standard, nil, ViloxHierarchyReadiness, &coverage,
                     standardSnapshots, standardChildren, fields, error);
                 if (!standardFacts) return nil;
                 ViloxCapturePhase(&timing, "scroll-visibility");
@@ -2586,12 +2595,11 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
             // truth comes through the hit-point channel itself — visibility
             // here is only a pre-gate — while readiness consumers (keyboard
             // geometry, scroll clipping, interruption visibility, stability
-            // equality) read geometric layout truth. Decided by fields and
-            // binding alone, so it is visible to both the request projection
-            // and the materialize walk below.
-            BOOL batchReadiness = !(bindTargets && [fields containsObject:@"clickable"]);
-            if (includeVisibility && !targeted && !scopedVisibility) {
-                if (!visibilityPlan || !bindingIndices || [fields containsObject:@"clickable"])
+            // equality) read geometric layout truth. Hit facts depend on
+            // requested fields, independently of retaining input bindings.
+            BOOL batchReadiness = !wantsHitPoints;
+            if ((includeVisibility || wantsHitPoints) && !targeted && !scopedVisibility) {
+                if (!visibilityPlan || !bindingIndices || wantsHitPoints)
                     ViloxRecordScrollReadPlan(@"full", @"complete_projection", NSNotFound, NSNotFound, 1);
                 ViloxCapturePhase(&timing, "candidate-visibility-context");
                 NSString *requestedIdentity = nil;
@@ -2611,7 +2619,7 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
                 visibility = source ? ViloxHierarchyAttributes(batchReadiness, error) : nil;
                 ViloxCapturePhase(&timing, "candidate-visibility");
                 if (current && !current(error)) return nil;
-                root = visibility ? ViloxVisibleSnapshotDeep(rootElement, visibility, source, app, 64, error) : nil;
+                root = visibility ? ViloxVisibleSnapshotDeep(rootElement, visibility, source, app, 64, &coverage, error) : nil;
                 // Bind the sample geometry to the same root as its published
                 // facts. The requested identity additionally proves the
                 // visibility projection still starts at the App process root.
@@ -2624,7 +2632,7 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
                 }
             }
             ViloxCapturePhase(&timing, "candidate-materialize");
-            ViloxHierarchyProjection projection = bindTargets && [fields containsObject:@"clickable"]
+            ViloxHierarchyProjection projection = wantsHitPoints
                 ? ViloxHierarchyComplete : ViloxHierarchyReadiness;
             // The visibility plan handed to the walk must match the attribute
             // the request actually cached: a batch readiness request never
@@ -2634,7 +2642,7 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
             // requires the precise boolean the attribute carries. Targeted
             // refinement re-reads precise visibility per selected target below.
             NSDictionary *materializeVisibility = batchReadiness ? nil : visibility;
-            NSArray *facts = scopedVisibility ? scopedVisibility[@"facts"] : targeted ? plannedFacts : root ? ViloxCaptureFacts(root, materializeVisibility, projection,
+            NSArray *facts = scopedVisibility ? scopedVisibility[@"facts"] : targeted ? plannedFacts : root ? ViloxCaptureFacts(root, materializeVisibility, projection, &coverage,
                 snapshots, children, fields, error) : nil;
             if (!facts) return nil;
             if (targeted && selected.count) {
@@ -2775,7 +2783,7 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
                 }
                 [nodes addObject:ViloxSerializeCaptureNode(node, children[index], texts[@(index)])];
             }
-            if (bindingIndices) {
+            if (bindingIndices && coverage.complete) {
                 // Select over the final canonical, frozen facts. Keep every
                 // structural occurrence; only the query binding is projected.
                 NSIndexSet *selectedBindings = bindingIndices(ViloxFrozenPlanInput(nodes, geometry), error);
@@ -2802,7 +2810,7 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
             return nil;
         }
         ViloxCaptureComplete(&timing);
-        NSMutableDictionary *result = [@{@"geometry": geometry, @"nodes": nodes,
+        NSMutableDictionary *result = [@{@"geometry": geometry, @"nodes": nodes, @"treeComplete": @(coverage.complete),
                  @"width": @(pixelWidth), @"height": @(pixelHeight)} mutableCopy];
         if (includeVisibility && !targeted) result[@"keyboardVisible"] = @(keyboardVisible);
         if (bindTargets) {
@@ -2862,6 +2870,7 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
         NSMutableArray<id<XCUIElementSnapshot>> *snapshots = [NSMutableArray new];
         NSMutableArray<NSArray<NSNumber *> *> *children = [NSMutableArray new];
         NSError *visibilityError = nil;
+        ViloxHierarchyCoverage coverage = {.complete = NO};
         BOOL batchReadiness = hierarchyProjection == ViloxHierarchyReadiness;
         NSDictionary *batchVisibility = foreground && wantsTree ? ViloxHierarchyAttributes(batchReadiness, &visibilityError) : nil;
         // A readiness capture pays no hit points, so the per-node occlusion
@@ -2881,7 +2890,7 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
             ViloxCapturePhase(&timing, "visible-context");
             __attribute__((objc_precise_lifetime)) id attributeSource = rootElement ? ViloxSnapshotAttributeDataSource(rootQuery, rootElement, &visibilityError) : nil;
             ViloxCapturePhase(&timing, "visible-request");
-            id<XCUIElementSnapshot> root = attributeSource && batchVisibility ? ViloxVisibleSnapshotDeep(rootElement, batchVisibility, attributeSource, app, 100, &visibilityError) : nil;
+            id<XCUIElementSnapshot> root = attributeSource && batchVisibility ? ViloxVisibleSnapshotDeep(rootElement, batchVisibility, attributeSource, app, 100, &coverage, &visibilityError) : nil;
             ViloxCapturePhase(&timing, "facts");
             // The hierarchy request already contains every structural/scalar
             // fact. hitPoint/suggestedHitpoints would fault AX and transform
@@ -2894,7 +2903,7 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
             // must not reject nodes on a missing additionalAttributes key.
             // A complete projection did cache it, and its hit-point capture
             // requires the precise boolean the attribute carries.
-            captureFacts = root ? ViloxCaptureFacts(root, batchReadiness ? nil : batchVisibility, hierarchyProjection, snapshots, children,
+            captureFacts = root ? ViloxCaptureFacts(root, batchReadiness ? nil : batchVisibility, hierarchyProjection, &coverage, snapshots, children,
                 nil, &visibilityError) : nil;
             geometry = captureFacts ? ViloxSampleRootGeometry(root, treeOrientation, error) : nil;
             if (!captureFacts || !geometry) {
@@ -2992,7 +3001,8 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
         }
         NSData *png = wantsPixels ? (display == original ? shot.PNGRepresentation : UIImagePNGRepresentation(display)) : [NSData data];
         double encodeMs = ViloxCaptureMilliseconds(encodeStarted, mach_absolute_time());
-        return @{@"geometry": geometry, @"nodes": nodes, @"targets": elements, @"nativeIdentities": nativeIdentities,
+        return @{@"geometry": geometry, @"nodes": nodes, @"treeComplete": @(coverage.complete),
+                 @"targets": elements, @"nativeIdentities": nativeIdentities,
                  @"screenReadMs": @(llround(screenMs)), @"screenEncodeMs": @(llround(encodeMs)),
                  @"hitPoints": [hitPoints copy], @"activationCandidates": [activationCandidates copy],
                  @"keyboardVisible": @(keyboardVisible), @"png": png,
@@ -3034,7 +3044,7 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
         BOOL switchPartNeeded = before.elementType == XCUIElementTypeSwitch &&
             (ViloxWantsField(fields, @"clickable") || ViloxWantsField(fields, @"checked"));
         NSUInteger depth = switchPartNeeded ? 100 : 0;
-        id<XCUIElementSnapshot> snapshot = visibility ? (depth > 4 ? ViloxVisibleSnapshotDeep(nativeElement, visibility, source, app, depth, error) : ViloxVisibleSnapshot(nativeElement, visibility, source, app, depth, error)) : nil;
+        id<XCUIElementSnapshot> snapshot = visibility ? ViloxVisibleSnapshot(nativeElement, visibility, source, app, depth, error) : nil;
         // The selector guard owns its consumed fields. An ID-only tap on an
         // editor must not resolve or complete the editor's unrelated value.
         NSDictionary *facts = snapshot ? ViloxSnapshotFacts(snapshot, visibility, CGRectNull,
@@ -3115,7 +3125,7 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
             // Re-prove the selected Switch's component in this current native
             // subtree; a prior activation point cannot authorize a new part.
             NSDictionary *visibility = ViloxVisibilityAttributes(&nativeError);
-            id<XCUIElementSnapshot> current = visibility ? ViloxVisibleSnapshotDeep(nativeElement, visibility, source, app, 100, &nativeError) : nil;
+            id<XCUIElementSnapshot> current = visibility ? ViloxVisibleSnapshot(nativeElement, visibility, source, app, 100, &nativeError) : nil;
             if (!current || nativeError || ![ViloxSnapshotIdentity(current) isEqualToString:expectedIdentity] ||
                 current.elementType != XCUIElementTypeSwitch || !CGRectEqualToRect(current.frame, target.frame))
                 return ViloxActivationHitTestReject(error, ViloxActivationSwitchPart, nativeError);
@@ -3162,7 +3172,13 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
             NSHashTable *ancestors = [NSHashTable hashTableWithOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality];
             if (!root || !ViloxHitTestOwnership(root, expectedIdentity, hitIdentity, [NSMutableArray new], [NSMutableArray new], targetPath, nil, occurrences, nil, ancestors,
                                                &ownership, error)) return ViloxActivationHitTestReject(error, ViloxActivationOwnershipTree, nativeError);
-            if (ownership.targetCount == 0) return ViloxActivationHitTestReject(error, ViloxActivationTargetMissing, nativeError);
+            if (ownership.targetCount == 0) {
+                // The fresh app snapshot no longer contains the retained AX target.
+                NSLog(@"Vilox native diagnostic: event=activation_hit_test requestId=%@ outcome=changed stage=target_missing",
+                      NSThread.currentThread.threadDictionary[@"ViloxExecutionTrace"] ?: @"");
+                if (error) *error = ViloxNativeError(@"XCTest activation target missing", ViloxNativeErrorCodeCaptureChanged);
+                return nil;
+            }
             if (ownership.targetCount != 1) return ViloxActivationHitTestReject(error, ViloxActivationTargetAlias, nativeError);
             if (ownership.hitCount == 0) {
                 if (!ViloxControlOwnsRelatedHit(target, provenPart, hit, targetPath, occurrences, YES, source, app, geometry, eventPoint, error)) {
@@ -3443,7 +3459,7 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
                 // On hardware a burst of long input can delay XCTest's acknowledgement
                 // beyond the action deadline even after the field has filled.
                 const unsigned long long frequency = TARGET_OS_SIMULATOR ? NSUIntegerMax : 120;
-                [path typeText:text atOffset:0 typingSpeed:frequency shouldRedact:NO];
+                [path typeText:text atOffset:0 typingSpeed:frequency shouldRedact:YES];
             }
             else {
                 if (!ViloxRequires(path, @[@"typeKey:modifiers:atOffset:", @"setModifiers:mergeWithCurrentModifierFlags:atOffset:"])) {
@@ -3524,12 +3540,18 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
     }
 }
 + (BOOL)submitRecord:(id)record completion:(void (^)(BOOL, NSString *))completion error:(NSError **)error {
+    BOOL invoking = NO;
     @try {
         id synthesizer = [(id)XCUIDevice.sharedDevice eventSynthesizer];
         if (!ViloxRequires(synthesizer, @[@"synthesizeEvent:completion:"])) {
             if (error) *error = ViloxEventError(@"XCTest event synthesizer changed before dispatch");
             return NO;
         }
+        if (![ViloxIssueBridge markCurrentDispatched]) {
+            if (error) *error = ViloxEventError(@"XCTest input owner unavailable before dispatch");
+            return NO;
+        }
+        invoking = YES;
         [synthesizer synthesizeEvent:record completion:^(BOOL success, NSError *nativeError) {
             completion(success && nativeError == nil,
                        success && nativeError == nil ? @"xctest_event_completion_success_with_closed_paths" :
@@ -3539,7 +3561,9 @@ static id<XCUIElementSnapshot> ViloxVisibleScrollTarget(XCUIElement *element, XC
     } @catch (NSException *exception) {
         // The daemon may already have accepted the event. Report the failure
         // without replaying the submitted record.
-        if (error) *error = ViloxEventError(@"XCTest dispatch exception after submission");
+        if (error) *error = invoking
+            ? ViloxNativeError(@"XCTest event submission unconfirmed", ViloxNativeErrorCodeInjectionUnconfirmed)
+            : ViloxEventError(@"XCTest event submission unavailable");
         return NO;
     }
 }

@@ -28,11 +28,18 @@ func writeFakeADB(t *testing.T, reverseList, initialProxy string) (string, strin
 log="$FAKE_ADB_LOG"
 reverse_file="$FAKE_ADB_REVERSE_FILE"
 printf '%s\n' "$*" >> "$log"
-serial=""
-if [ "$1" = "-s" ]; then
-  serial="$2"
-  shift 2
-fi
+case "$1" in
+  devices) printf 'List of devices attached\nemulator-5556 device transport_id:1\nserial-1 device transport_id:2\n'; exit 0 ;;
+  -s) printf '/fake/proxy.avd\nOK\n'; exit 0 ;;
+  -t)
+    case "$*" in
+      *ro.kernel.qemu*) if [ "$2" = 1 ]; then echo 1; else echo 0; fi; exit 0 ;;
+      *ro.serialno*) echo serial-1; exit 0 ;;
+      *get-serialno*) echo emulator-5556; exit 0 ;;
+    esac
+    serial="emulator-5556"
+    shift 2 ;;
+esac
 case "$1" in
   reverse)
     case "$2" in
@@ -91,11 +98,11 @@ func readFile(t *testing.T, path string) string {
 }
 
 func simulatorDevice() contracts.Device {
-	return contracts.Device{Platform: "android", Kind: "simulator", DeviceID: "device-1", DebugTarget: "emulator-5556"}
+	return contracts.Device{Platform: "android", Kind: "simulator", DeviceID: "device-1", DebugTarget: "emulator-5556", PlatformIdentityRef: "android:simulator:/fake/proxy.avd"}
 }
 
 func physicalDevice() contracts.Device {
-	return contracts.Device{Platform: "android", Kind: "physical", DeviceID: "device-1", DebugTarget: "serial-1"}
+	return contracts.Device{Platform: "android", Kind: "physical", DeviceID: "device-1", DebugTarget: "serial-1", PlatformIdentityRef: "android:serial-1"}
 }
 
 func writePorts(t *testing.T, p *Provider, ports map[string]int) {

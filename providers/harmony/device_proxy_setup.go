@@ -112,8 +112,13 @@ type wlanNode struct {
 	// sits several levels below it. The selected-mode test reads this field
 	// so the column is recognized on either build, while `checked` keeps its
 	// own-node meaning for everything else.
-	subtreeChecked bool
-	editable       bool
+	subtreeChecked  bool
+	owner, windowID string
+	scope           int
+	dialog          bool
+	visible         bool
+	enabled         bool
+	focused         bool
 }
 
 func (n wlanNode) center() (int64, int64) {
@@ -156,23 +161,25 @@ func findClickableExactID(nodes []wlanNode, id string) *wlanNode {
 }
 
 func findInput(nodes []wlanNode, idFragment string) *wlanNode {
+	var found *wlanNode
 	for i := range nodes {
-		// HarmonyOS accessibility does not expose the editable flag on text
-		// inputs, so the inputs are located by control type and stable id. Newer
-		// system builds leave the input's own id empty and put the stable key on
-		// the enclosing label row instead.
-		if nodes[i].class == "TextInput" && strings.Contains(nodes[i].id, idFragment) {
-			return &nodes[i]
+		n := &nodes[i]
+		if n.owner != settingsAppID || n.windowID == "" || !n.visible || !n.enabled || n.class != "TextInput" {
+			continue
 		}
-		if nodes[i].class == "TextInput" {
-			for _, parentID := range nodes[i].parentIDs {
-				if strings.Contains(parentID, idFragment) {
-					return &nodes[i]
-				}
+		// Some builds put the stable key on the enclosing label row.
+		matched := strings.Contains(n.id, idFragment)
+		for _, parentID := range n.parentIDs {
+			matched = matched || strings.Contains(parentID, idFragment)
+		}
+		if matched {
+			if found != nil {
+				return nil
 			}
+			found = n
 		}
 	}
-	return nil
+	return found
 }
 
 // hdcLayoutNode mirrors one node of the `uitest dumpLayout` JSON document. All
@@ -204,30 +211,54 @@ func hdcBounds(raw string) []int64 {
 
 func flattenHdcTree(root hdcLayoutNode) []wlanNode {
 	out := []wlanNode{}
-	var visit func(node hdcLayoutNode, parentIDs []string) bool
-	visit = func(node hdcLayoutNode, parentIDs []string) bool {
+	var visit func(node hdcLayoutNode, parentIDs []string, parent wlanNode) bool
+	visit = func(node hdcLayoutNode, parentIDs []string, parent wlanNode) bool {
 		attrs := node.Attributes
 		subtree := attrs["checked"] == "true"
 		index := len(out)
-		out = append(out, wlanNode{
+		// The merged display has one child per window. Keep distinct
+		// UIExtensions and nested dialogs separate even in the same window.
+		owner, windowID := parent.owner, parent.windowID
+		scope, dialog := parent.scope, parent.dialog
+		if index == 0 || len(parentIDs) == 1 && parent.owner == "" {
+			owner, windowID, scope = attrs["bundleName"], attrs["hostWindowId"], index+1
+		} else if attrs["bundleName"] != "" && attrs["bundleName"] != owner ||
+			attrs["hostWindowId"] != "" && attrs["hostWindowId"] != windowID {
+			owner, windowID, scope = "", "", 0
+		}
+		switch attrs["type"] {
+		case "Dialog", "AlertDialog", "UIExtensionComponent", "UIExtension":
+			scope, dialog = index+1, true
+		}
+		bounds := hdcBounds(attrs["bounds"])
+		visible := parent.visible && attrs["visible"] != "false"
+		enabled := parent.enabled && attrs["enabled"] != "false"
+		current := wlanNode{
+			owner: owner, windowID: windowID, scope: scope, dialog: dialog,
+			visible: visible && attrs["visible"] == "true" && len(bounds) == 4 &&
+				bounds[0] >= 0 && bounds[1] >= 0 && bounds[0] < bounds[2] && bounds[1] < bounds[3],
+			enabled:   enabled && attrs["enabled"] == "true",
+			focused:   attrs["focused"] == "true",
 			id:        attrs["id"],
 			text:      attrs["text"],
 			class:     attrs["type"],
-			bounds:    hdcBounds(attrs["bounds"]),
+			bounds:    bounds,
 			parentIDs: append([]string(nil), parentIDs...),
 			clickable: attrs["clickable"] == "true",
 			checked:   attrs["checked"] == "true",
-		})
+		}
+		out = append(out, current)
+		current.visible, current.enabled = visible, enabled
 		childParents := append(append([]string(nil), parentIDs...), attrs["id"])
 		for _, child := range node.Children {
-			if visit(child, childParents) {
+			if visit(child, childParents, current) {
 				subtree = true
 			}
 		}
 		out[index].subtreeChecked = subtree
 		return subtree
 	}
-	visit(root, nil)
+	visit(root, nil, wlanNode{visible: true, enabled: true})
 	return out
 }
 
@@ -352,27 +383,45 @@ func (p *Provider) uiInputSwipe(ctx context.Context, d contracts.Device, fx, fy,
 	return err
 }
 
-// fillField enters text into the input whose bounds contain (x,y), replacing
-// any existing content. The shell inputText primitive only appends, so a bare
-// inputText call corrupts a field that already holds a value. Clicking first
-// focuses the field, CTRL+A selects whatever it holds, and the focused `text`
-// primitive then overwrites the selection — reliable on empty and filled
-// fields alike.
-func (p *Provider) fillField(ctx context.Context, d contracts.Device, x, y int64, text string) error {
+// Re-read the same Settings window after focus acquisition and selection.
+// A dialog, a different editor or an app switch must stop the next key.
+func (p *Provider) fillField(ctx context.Context, d contracts.Device, field *wlanNode, id, text string) error {
+	checkFocus := func() error {
+		nodes, err := p.settingsTree(ctx, d)
+		if err != nil {
+			return err
+		}
+		for _, dialog := range providers.SystemDialogs("harmony") {
+			if button, err := offlineWarningButton(nodes, dialog); err != nil || button != nil {
+				return errors.New("HARMONY_PROXY_FIELD_CHANGED")
+			}
+		}
+		current := findInput(nodes, id)
+		if current == nil || current.windowID != field.windowID || current.id != field.id || !current.focused ||
+			current.text != field.text {
+			return errors.New("HARMONY_PROXY_FIELD_CHANGED")
+		}
+		return nil
+	}
 	if strings.ContainsAny(text, "\x00\n\r") {
 		return errors.New("HARMONY_PROXY_VALUE_INVALID")
 	}
-	if _, err := p.shell(ctx, d, []string{"uitest", "uiInput", "click",
-		strconv.FormatInt(x, 10), strconv.FormatInt(y, 10)}); err != nil {
+	if err := p.settingsTapNode(ctx, d, *field); err != nil {
 		return err
 	}
 	if err := sleepCtx(ctx, 400); err != nil {
+		return err
+	}
+	if err := checkFocus(); err != nil {
 		return err
 	}
 	if _, err := p.shell(ctx, d, []string{"uitest", "uiInput", "keyEvent", "2072", "2017"}); err != nil {
 		return err
 	}
 	if err := sleepCtx(ctx, 300); err != nil {
+		return err
+	}
+	if err := checkFocus(); err != nil {
 		return err
 	}
 	_, err := p.shell(ctx, d, []string{"uitest", "uiInput", "text", text})
@@ -392,7 +441,9 @@ func (p *Provider) uiInputKeyBack(ctx context.Context, d contracts.Device) error
 // its own App forward from there, and a manual capture leaves the device on a
 // screen the user recognises rather than a foreign settings page.
 func (p *Provider) leaveSettings(ctx context.Context, d contracts.Device) {
-	ctx = context.WithoutCancel(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 	if err := p.verifyWLANPhone(ctx, d); err != nil {
 		slog.WarnContext(ctx, "harmony settings exit target unavailable", "error", err)
 		return
@@ -402,22 +453,11 @@ func (p *Provider) leaveSettings(ctx context.Context, d contracts.Device) {
 	}
 }
 
-// DismissSystemDialog answers a declared OS popup through the shell UiTest
-// channel rather than the executor's act path. The dialogs this platform
-// declares — the WLAN offline warning above all — are sceneboard UIExtension
-// overlays: the executor's act read locates a focused window by bundle name,
-// which the overlay never provides, so the act path cannot settle there. The
-// shell `uitest uiInput click` primitive drives the foreground window
-// regardless of bundle identity, which is exactly what answering a system
-// overlay requires, and is the same channel this provider already relies on
-// to navigate the Settings proxy flow. Detection and button identity stay in
-// the orchestrator; this method only lands the tap it was given.
-func (p *Provider) DismissSystemDialog(ctx context.Context, d contracts.Device, x, y int64) (bool, error) {
-	if _, err := p.shell(ctx, d, []string{"uitest", "uiInput", "click",
-		strconv.FormatInt(x, 10), strconv.FormatInt(y, 10)}); err != nil {
-		return false, err
-	}
-	return true, nil
+// DismissSystemDialog is the orchestrator's observation hook. A read must
+// never tap or fall through to the generic coordinate executor. Only an
+// explicit action watcher can answer a live, attributed system dialog.
+func (p *Provider) DismissSystemDialog(context.Context, contracts.Device, int64, int64) (bool, error) {
+	return false, nil
 }
 
 // AnswerDeclaredSystemDialogs reads one foreground frame and answers a matching
@@ -426,8 +466,8 @@ func (p *Provider) AnswerDeclaredSystemDialogs(ctx context.Context, d contracts.
 	// Reuse a clear editor inventory from this scan interval only. A blocked
 	// action with no new inventory still gets a normal foreground scan.
 	p.editorMu.Lock()
-	service := p.editorServices[d.DeviceID]
-	observed := service != nil && service.lastClearLayout.After(since)
+	service := p.editorServices[d.PreparationID]
+	observed := service != nil && service.device.DeviceID == d.DeviceID && service.lastClearLayout.After(since)
 	p.editorMu.Unlock()
 	if observed {
 		return false, nil
@@ -744,58 +784,59 @@ func (p *Provider) openConnectedNetworkDetail(ctx context.Context, d contracts.D
 	return "", nil, errors.New("HARMONY_WLAN_DETAIL_NOT_REACHED")
 }
 
-// dismissOfflineWarning confirms the WLAN offline dialog when it is showing.
-// Detection and button identity come from the platform dialog contract in
-// providers.SystemDialogs — the same declaration the run-time dismissal
-// consumes — so the proxy flow never drifts into its own private copy of what
-// this dialog looks like. The dialog appears precisely because the freshly
-// written capture proxy makes the system's connectivity probe fail, which is
-// the steady state of capturing: "Yes" keeps the proxied network, never "No"
-// (which would drop the network capture depends on). Returns true when a
-// dialog was dismissed.
+// The system overlay has no focused window of its own. Only the merged
+// sceneboard window or a dialog subtree in it can authorize a shell tap.
+func offlineWarningButton(nodes []wlanNode, dialog providers.SystemDialog) (*wlanNode, error) {
+	markers, captions := dialog.Markers(), dialog.ButtonCaptions()
+	bodyScopes := map[int]bool{}
+	var buttons []*wlanNode
+	for i := range nodes {
+		n := &nodes[i]
+		if n.owner != "com.ohos.sceneboard" || n.windowID == "" || !n.visible {
+			continue
+		}
+		if n.class == "Button" {
+			id := n.id == dialog.ButtonID || strings.HasSuffix(n.id, "."+dialog.ButtonID)
+			caption := textMatchesAny(n.text, captions)
+			// A caption alone only identifies a button inside a dialog.
+			if n.enabled && n.clickable && (id && (n.text == "" || caption) || n.dialog && n.id == "" && caption) {
+				buttons = append(buttons, n)
+			}
+			continue
+		}
+		for _, marker := range markers {
+			// A generic confirmation also appears in unrelated system dialogs.
+			if marker == "是否继续使用" && !strings.Contains(n.text, "网络") && !strings.Contains(n.text, "WLAN") {
+				continue
+			}
+			if strings.Contains(strings.ToLower(n.text), strings.ToLower(marker)) {
+				bodyScopes[n.scope] = true
+				break
+			}
+		}
+	}
+	if len(bodyScopes) == 0 {
+		return nil, nil
+	}
+	if len(bodyScopes) != 1 || len(buttons) != 1 || !bodyScopes[buttons[0].scope] {
+		return nil, errors.New("HARMONY_OFFLINE_WARNING_NO_CONFIRM")
+	}
+	return buttons[0], nil
+}
+
 func (p *Provider) dismissOfflineWarning(ctx context.Context, d contracts.Device, nodes []wlanNode) (bool, error) {
-	var dialog *providers.SystemDialog
-	for i := range providers.SystemDialogs("harmony") {
-		candidate := providers.SystemDialogs("harmony")[i]
-		dialog = &candidate
-		break
-	}
-	if dialog == nil {
-		return false, nil
-	}
-	offline := false
-	for _, n := range nodes {
-		for _, marker := range dialog.Markers() {
-			if strings.Contains(n.text, marker) {
-				offline = true
-				break
-			}
+	for _, dialog := range providers.SystemDialogs("harmony") {
+		button, err := offlineWarningButton(nodes, dialog)
+		if err != nil || button == nil {
+			return false, err
 		}
-		if offline {
-			break
+		if err := p.settingsTapNode(ctx, d, *button); err != nil {
+			return false, err
 		}
+		slog.InfoContext(ctx, "harmony proxy offline warning confirmed: keeping proxied network")
+		return true, nil
 	}
-	if !offline {
-		return false, nil
-	}
-	for _, n := range nodes {
-		matchedID := strings.HasSuffix(n.id, dialog.ButtonID) || n.id == dialog.ButtonID
-		matchedText := false
-		for _, caption := range dialog.ButtonCaptions() {
-			if n.text == caption {
-				matchedText = true
-				break
-			}
-		}
-		if n.class == "Button" && n.clickable && (matchedID || matchedText) {
-			if err := p.settingsTapNode(ctx, d, n); err != nil {
-				return false, err
-			}
-			slog.InfoContext(ctx, "harmony proxy offline warning confirmed: keeping proxied network")
-			return true, nil
-		}
-	}
-	return false, errors.New("HARMONY_OFFLINE_WARNING_NO_CONFIRM")
+	return false, nil
 }
 
 // revealProxyRow scrolls the network detail list until the clickable Proxy row
@@ -1099,15 +1140,14 @@ func (p *Provider) fillProxyInputs(ctx context.Context, d contracts.Device, next
 					if host.text == next.host && port.text == next.port {
 						return nil
 					}
-					field, key, want := host, "host", next.host
+					field, key, want := host, hostnameInputID, next.host
 					if host.text == next.host {
-						field, key, want = port, "port", next.port
+						field, key, want = port, portInputID, next.port
 					}
 					if filledGeneration, filled := filledAt[key]; filled && filledGeneration == generation {
 						return errors.New("HARMONY_PROXY_VALUE_MISMATCH")
 					}
-					x, y := field.center()
-					if err := p.fillField(ctx, d, x, y, want); err != nil {
+					if err := p.fillField(ctx, d, field, key, want); err != nil {
 						return err
 					}
 					filledAt[key] = generation

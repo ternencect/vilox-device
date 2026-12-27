@@ -45,7 +45,7 @@ func (p *Provider) Reset(ctx context.Context, d contracts.Device, request provid
 	if err != nil {
 		return err
 	}
-	transport, err := p.pinLifecycleTransport(ctx, d)
+	transport, err := p.transport(d)
 	if err != nil {
 		return err
 	}
@@ -53,9 +53,13 @@ func (p *Provider) Reset(ctx context.Context, d contracts.Device, request provid
 }
 
 func resetOnTransport(ctx context.Context, transport *lifecycleTransport, user string, request providers.ResetRequest) error {
+	id, _, err := transport.forUser(ctx, user)
+	if err != nil {
+		return err
+	}
 	switch request.Mode {
 	case "app-data":
-		output, err := transport.shell(ctx, []string{"pm", "clear", "--user", user, request.App})
+		output, err := providers.Run(ctx, shellCommand(transport, id, []string{"pm", "clear", "--user", user, request.App}, 30*time.Second))
 		if err != nil {
 			return err
 		}
@@ -64,16 +68,18 @@ func resetOnTransport(ctx context.Context, transport *lifecycleTransport, user s
 		}
 		return nil
 	case "reinstall":
-		output, err := transport.shell(ctx, []string{"pm", "uninstall", "--user", user, request.App})
+		output, err := providers.Run(ctx, shellCommand(transport, id, []string{"pm", "uninstall", "--user", user, request.App}, 30*time.Second))
 		if err != nil {
 			return err
 		}
 		if strings.TrimSpace(string(output)) != "Success" {
 			return errors.New("pm uninstall did not return Success")
 		}
-		out, err := runInstallWithAutoAccept(ctx, transport, func() ([]byte, error) {
-			return transport.run(ctx, androidAppReinstallArgs(user, request.Artifact), 2*time.Minute)
-		})
+		id, _, err = transport.forUser(ctx, user)
+		if err != nil {
+			return err
+		}
+		out, err := runInstall(ctx, transport, id, user, androidAppReinstallArgs(user, request.Artifact), providers.Run)
 		if err != nil {
 			return err
 		}
