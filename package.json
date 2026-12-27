@@ -1,6 +1,6 @@
 {
   "name": "vilox-device",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "description": "Vilox device executors and local preparation",
   "engines": {
