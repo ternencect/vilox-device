@@ -308,6 +308,11 @@ func (p *Provider) ExecutePreparation(ctx context.Context, r contracts.Preparati
 		}
 		return providers.PreparationResult{Binding: binding, Resources: providers.FinishedResources(r, index)}, nil
 	case "launch":
+		if service.bridge == nil {
+			if err := p.closePreviousRunner(ctx, service, 0); err != nil {
+				return providers.PreparationResult{}, err
+			}
+		}
 		if e := p.terminateApp(ctx, r.BaseDevice, "dev.vilox.mobile", providers.Run); e != nil {
 			return providers.PreparationResult{}, e
 		}
@@ -324,6 +329,7 @@ func (p *Provider) ExecutePreparation(ctx context.Context, r contracts.Preparati
 			return providers.PreparationResult{}, e
 		}
 		service.launcher = providers.ProcessKey(r)
+		service.runnerPort = providers.BindingInt(r, "forwardPort")
 		return providers.PreparationResult{Resources: providers.FinishedResources(r, index)}, nil
 	case "native_connect":
 		// ConnectPrepared qualifies the live SDK and observes this session's

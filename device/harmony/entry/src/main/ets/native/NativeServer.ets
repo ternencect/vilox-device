@@ -15,11 +15,13 @@ import { NativeReadAbandoned } from './NativeUiTest';
 import { MjpegStream } from './MjpegStream';
 interface ResponseError { code: string; method: string; }
 interface RequestFields { deviceId: string; sessionId: string; projection: string; verifySDK?: boolean; }
+interface RunnerClose { deviceId: string; preparationId: string; }
 interface MjpegParameters { fps: number; maxSide: number; }
 enum RequestStage { Handle = 'HANDLE', Send = 'RESPONSE_SEND' }
 function requestMethod(path: string): string {
   switch (path) {
     case '/v2/hello': return 'hello';
+    case '/v2/runner/close': return 'runner_close';
     case '/v2/session/open': return 'session/open';
     case '/v2/session/status': return 'session_status';
     case '/v2/session/stop': return 'session_stop';
@@ -34,9 +36,10 @@ function requestMethod(path: string): string {
 }
 export class NativeServer {
   private connectionSequence: number = 0;
-  // The executor serves until the platform terminates its process; there is no
-  // RPC shutdown path. Awaiting this promise is awaiting process exit.
-  async waitUntilClosed(): Promise<void> { await new Promise<void>((resolve: () => void): void => {}); }
+  private closing: boolean = false;
+  private finish?: () => void;
+  private closed: Promise<void> = new Promise<void>((resolve: () => void): void => { this.finish = resolve; });
+  waitUntilClosed(): Promise<void> { return this.closed; }
   private server: socket.TCPSocketServer = socket.constructTCPSocketServerInstance();
   private runtime: NativeRuntime;
   private config: Bootstrap;
@@ -195,6 +198,27 @@ export class NativeServer {
         handling = true;
         method = requestMethod(first[1]); requestSequence++;
         sendStarted = false; sendCompleted = false; diagnostic('request_received');
+        if (this.closing) { close(); return; }
+        // Only the host that launched this exact test can finish it. Closing
+        // an ordinary HTTP connection or stopping an attempt keeps it alive.
+        if (first[1] === '/v2/runner/close') {
+          const request = JSON.parse(body) as RunnerClose;
+          if (request.deviceId !== this.config.deviceId || request.preparationId !== this.config.preparationId) {
+            close(); return;
+          }
+          this.closing = true;
+          this.mjpeg.close();
+          this.runtime.close().then(async (): Promise<void> => {
+            await this.server.close();
+            await respond('200 OK', request, false);
+          }).catch((): void => {
+            this.failureDiagnostic('VILOX_NATIVE_REQUEST_FAILED method=runner_close stage=SHUTDOWN');
+          }).finally(async (): Promise<void> => {
+            await close();
+            if (this.finish) { this.finish(); }
+          });
+          return;
+        }
         if (first[1] === '/v2/mjpeg') {
           const request = JSON.parse(body) as MjpegParameters;
           if (!Number.isInteger(request.fps) || request.fps < 1 || request.fps > 30 ||

@@ -140,6 +140,10 @@ export class MjpegStream {
     }
   }
 
+  close(): void {
+    this.clients.forEach((client: MjpegClient): void => client.close());
+  }
+
   private capture(token: number): void {
     if (token !== this.epoch) { return; }
     if (!this.running || this.clients.size === 0) {

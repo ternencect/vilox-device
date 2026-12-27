@@ -551,4 +551,4 @@ type WirelessCandidate struct {
 	ConnectionState string `json:"connectionState,omitempty,omitzero"`
 }
 
-var NativeSourceHashes = map[string]string{"android": "b7af2ed719395ee645a089a49a214864722f2e3fb2fea72d73c30e9e214f5662", "ios": "6c0fe3e44852952d7b959f4c6b0a1cd7752d227090fa08ff07d96f2f055cac73", "harmony": "3f465f6999622baf06012afbe34e0f9a299be787b5d9dce8c09305b39aaf141b"}
+var NativeSourceHashes = map[string]string{"android": "b7af2ed719395ee645a089a49a214864722f2e3fb2fea72d73c30e9e214f5662", "ios": "6c0fe3e44852952d7b959f4c6b0a1cd7752d227090fa08ff07d96f2f055cac73", "harmony": "49a13512fb0244177e5151f7ceda4182d477f0ab0be5651a822c53cf3e7fb546"}
