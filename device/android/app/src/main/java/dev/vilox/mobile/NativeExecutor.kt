@@ -189,11 +189,11 @@ internal class NativeExecutor(private val ui: UiAutomation, private val session:
         if (request.action.kind != "scrollUntil") keyboardSwitchWindow = null
         val scoped = object : ActDriver by actDriver {
             override fun input(action: NativeActAction, target: ActTarget?, destination: ActTarget?, current: () -> Unit): InputCompletion {
-                val scopedCurrent = {
+                val scopedCurrent: () -> Unit = {
                     current()
                     when {
                         target == null -> if (appFocus.current(current) != request.app) throw NativeActAbort("APP_NOT_FOREGROUND")
-                        target.point == null -> capture.checkInputWindow(request.app, target.frame.windowId, null, current)
+                        target.point == null -> capture.inputWindows(request.app, target.frame.windowId, current)
                         else -> ui.withObservationRoot(observationScope) { root ->
                             if (root?.packageName?.toString() != request.app) throw NativeActAbort("APP_NOT_FOREGROUND")
                         }
@@ -592,7 +592,14 @@ internal class NativeExecutor(private val ui: UiAutomation, private val session:
             return settleAppend(runPointerInput(expected, evidence, contactCurrent, {
                 check(target, checkpoint)
                 destination?.let { check(it, checkpoint) }
-                capture.checkInputWindow(target.frame.app, target.frame.windowId, target.frame.geometry(), checkpoint)
+                val windows = capture.inputWindows(target.frame.app, target.frame.windowId, checkpoint)
+                if (!target.frame.geometry().sameRouting(windows)) {
+                    // IME transitions can change the touchable union without covering
+                    // the selected node. Reject this DOWN. NativeAct may resolve a
+                    // selector again only with a proven zero-dispatch receipt.
+                    val selectors = target.ref != null && (destination == null || destination.ref != null)
+                    throw NativeActAbort(if (selectors) "TARGET_NOT_STABLE" else "TARGET_COVERED")
+                }
             }, body, checkpoint))
         }
     }
