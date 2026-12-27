@@ -66,7 +66,7 @@ func (p *Provider) PlanPreparation(ctx context.Context, r contracts.PreparationR
 	if e != nil || !info.Mode().IsRegular() || !strings.HasSuffix(artifact, ".apk") {
 		return r, &providers.PrepareError{Code: "ANDROID_EXECUTOR_APK_REQUIRED", BeforeEffect: true}
 	}
-	transport, e := p.pinTransport(ctx, r.BaseDevice)
+	transport, e := p.transport(r.BaseDevice)
 	if e != nil {
 		return r, e
 	}
@@ -76,7 +76,7 @@ func (p *Provider) PlanPreparation(ctx context.Context, r contracts.PreparationR
 	if explicitArtifact {
 		r.Bindings["explicitArtifact"] = artifact
 	}
-	user, e := p.currentUser(ctx, transport)
+	_, user, e := transport.forUser(ctx, "")
 	if e != nil {
 		return r, e
 	}
@@ -93,14 +93,30 @@ func (p *Provider) PlanPreparation(ctx context.Context, r contracts.PreparationR
 }
 
 func (p *Provider) ExecutePreparation(ctx context.Context, r contracts.PreparationRecord, index int) (providers.PreparationResult, error) {
-	transport, e := p.verifiedPreparationTransport(ctx, r)
-	if e != nil {
-		return providers.PreparationResult{}, e
+	transport, err := p.transport(r.BaseDevice)
+	if err != nil {
+		return providers.PreparationResult{}, err
 	}
-	return p.executeNativePreparation(ctx, r, index, transport)
+	result, err := p.executeNativePreparation(ctx, r, index, transport)
+	if err == nil {
+		return result, nil
+	}
+	// Once launch succeeds only its exit observer may undo the preparation.
+	// Even an already-cancelled native_connect must stop and await that child.
+	if r.Steps[index].Kind == "native_connect" {
+		return result, errors.Join(err, p.Registry.Processes.StopAndWait(context.WithoutCancel(ctx), providers.ProcessKey(r)))
+	}
+	cleanup := transport.preparationCleanup(r)
+	if cleanupErr := cleanup(); cleanupErr != nil {
+		err = errors.Join(err, cleanupErr)
+	}
+	return result, err
 }
 
 func (p *Provider) executeNativePreparation(ctx context.Context, r contracts.PreparationRecord, index int, transport *lifecycleTransport) (providers.PreparationResult, error) {
+	if err := ctx.Err(); err != nil {
+		return providers.PreparationResult{}, err
+	}
 	var e error
 	switch r.Steps[index].Kind {
 	case "configure":
@@ -122,15 +138,21 @@ func (p *Provider) executeNativePreparation(ctx context.Context, r contracts.Pre
 		}
 		return providers.PreparationResult{Binding: map[string]any{"artifactSnapshot": snapshot}}, nil
 	case "hide_error_dialogs":
-		if e = p.hideAndroidErrorDialogs(ctx, transport); e != nil {
-			return providers.PreparationResult{}, e
-		}
-		return providers.PreparationResult{}, nil
+		return providers.PreparationResult{}, transport.setTemporarySetting(ctx, r, hideDialogs)
 	case "wake_screen":
-		if e = p.wakeAndroidScreen(ctx, transport); e != nil {
-			return providers.PreparationResult{}, e
+		// Finish the previous launcher (including its setting restoration)
+		// before sampling the new preparation's original values.
+		if previous := r.BaseDevice.PreparationID; previous != "" {
+			old := r
+			old.PreparationID = previous
+			if err := p.Registry.Processes.StopAndWait(ctx, providers.ProcessKey(old)); err != nil {
+				return providers.PreparationResult{}, err
+			}
 		}
-		return providers.PreparationResult{}, nil
+		if err := transport.setTemporarySetting(ctx, r, stayAwake); err != nil {
+			return providers.PreparationResult{}, err
+		}
+		return providers.PreparationResult{}, p.wakeAndroidScreen(ctx, transport)
 	case "install":
 		return p.preparationInstall(ctx, r, index, transport)
 	case "app_command":
@@ -141,7 +163,7 @@ func (p *Provider) executeNativePreparation(ctx context.Context, r contracts.Pre
 			return providers.PreparationResult{}, err
 		}
 		user := providers.BindingString(r, "androidUserId")
-		id, err := transport.currentID(ctx)
+		id, _, err := transport.forUser(ctx, user)
 		if err != nil {
 			return providers.PreparationResult{}, err
 		}
@@ -176,17 +198,7 @@ func (p *Provider) executeNativePreparation(ctx context.Context, r contracts.Pre
 	}
 }
 
-func (p *Provider) hideAndroidErrorDialogs(ctx context.Context, transport *lifecycleTransport) error {
-	if _, err := transport.shell(ctx, []string{"settings", "put", "global", "hide_error_dialogs", "1"}); err != nil {
-		return err
-	}
-	return nil
-}
-
 func (p *Provider) wakeAndroidScreen(ctx context.Context, transport *lifecycleTransport) error {
-	if _, err := transport.shell(ctx, []string{"settings", "put", "global", "stay_on_while_plugged_in", "7"}); err != nil {
-		return err
-	}
 	if _, err := transport.shell(ctx, []string{"input", "keyevent", "KEYCODE_WAKEUP"}); err != nil {
 		return err
 	}

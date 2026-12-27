@@ -3,19 +3,29 @@ package android
 import (
 	"context"
 	"errors"
-	"strconv"
 	"strings"
+	"time"
+
+	"github.com/vilox-io/vilox-device/providers"
 )
 
-func (p *Provider) currentUser(ctx context.Context, transport *lifecycleTransport) (string, error) {
-	out, err := transport.shell(ctx, []string{"am", "get-current-user"})
+// Resolve the user on the very handle that will execute the command. An
+// unprepared App manager has no prior binding and uses the current user.
+func (t *lifecycleTransport) forUser(ctx context.Context, expected string) (string, string, error) {
+	id, err := t.currentID(ctx)
 	if err != nil {
-		return "", err
+		return "", "", err
+	}
+	out, err := providers.Run(ctx, shellCommand(t, id, []string{"am", "get-current-user"}, 30*time.Second))
+	if err != nil {
+		return "", "", err
 	}
 	user := strings.TrimSpace(string(out))
-	n, parseErr := strconv.ParseUint(user, 10, 32)
-	if parseErr != nil || strconv.FormatUint(n, 10) != user {
-		return "", errors.New("invalid Android current user")
+	if !canonicalDecimal(user, 32, false) {
+		return "", "", errors.New("invalid Android current user")
 	}
-	return user, nil
+	if expected != "" && user != expected {
+		return "", "", errors.New("ANDROID_PREPARATION_USER_CHANGED")
+	}
+	return id, user, nil
 }

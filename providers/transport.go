@@ -69,7 +69,12 @@ type ProtocolError struct {
 func (e *ProtocolError) Error() string { return e.Code }
 func (e *ProtocolError) Unwrap() error { return e.Cause }
 
-func (e *TransportError) Error() string { return "NATIVE_TRANSPORT_FAILED" }
+func (e *TransportError) Error() string {
+	if errors.Is(e.Cause, contracts.ErrActSelectorUnsupported) {
+		return e.Cause.Error()
+	}
+	return "NATIVE_TRANSPORT_FAILED"
+}
 func (e *TransportError) Unwrap() error { return e.Cause }
 
 type nativeWrite struct{ bytes atomic.Int64 }
@@ -109,7 +114,9 @@ type Agent struct {
 	// not authenticate (loopback-only carriers such as the iOS simulator).
 	AccessToken string
 	// Reject new lookups after launcher exit without interrupting in-flight inputs.
-	launcherExit LauncherExit
+	launcherExit  LauncherExit
+	preparation   *preparationAttempt
+	preparationID string
 }
 
 // The endpoint is derived by the platform adapter from an owned debug forward
@@ -317,10 +324,10 @@ func (a *Agent) Call(ctx context.Context, method string, in, out any) error {
 	if id := executiontrace.TraceID(ctx); id != "" {
 		r.Header.Set("X-Vilox-Trace-ID", id)
 	}
-	if read {
-		// This internal read contract keeps the request stream open until the
-		// response. A peer FIN then explicitly abandons the read, rather than
-		// being mistaken for a generic HTTP client's legitimate half-close.
+	if read || method == "act" {
+		// Internal callers keep the request stream open through the reply.
+		// Android can therefore treat FIN as cancellation even while an act
+		// is waiting for its target. Other HTTP clients can still half-close.
 		r.Header.Set("X-Vilox-Read-Lifetime", "connection")
 	}
 	write := &nativeWrite{}
@@ -445,6 +452,8 @@ func (a *Agent) Call(ctx context.Context, method string, in, out any) error {
 		return &ProtocolError{Code: "NATIVE_HTTP_RESPONSE_INVALID", Cause: fmt.Errorf("native %s: status %d", method, resp.StatusCode)}
 	}
 	shape := map[string]string{
+		"hello":              "NativeHello",
+		"session/open":       "NativeHello",
 		"execute":            "NativeExecutionReply",
 		"act":                "NativeActResult",
 		"candidate":          "NativeCandidate",
@@ -484,6 +493,16 @@ func (a *Agent) Call(ctx context.Context, method string, in, out any) error {
 		return fail(observationDecodeFailed, &ProtocolError{Code: "NATIVE_RESPONSE_TRAILING_DATA"})
 	}
 	if observing {
+		request, ok := in.(contracts.NativeObservationRequest)
+		if !ok {
+			// Agent.Call also accepts JSON-shaped Go inputs.
+			if err := json.Unmarshal(b, &request); err != nil {
+				return fail(observationRequestInvalid, err)
+			}
+		}
+		if err := validateObservationReply(*observation, request); err != nil {
+			return fail(observationResponseInvalid, err)
+		}
 		observation.ResponseStage = "complete"
 		observation.ResponseReadMs = readMs
 		observation.ResponseDecodeMs = time.Since(decodeStarted).Milliseconds()
@@ -817,36 +836,110 @@ func (r *AgentRegistry) Get(d contracts.Device) (*Agent, error) {
 }
 
 func (r *AgentRegistry) Bind(d contracts.Device, a *Agent) error {
+	return r.bind(context.Background(), d, a)
+}
+
+func (r *AgentRegistry) bind(ctx context.Context, d contracts.Device, a *Agent) error {
 	if d.DeviceID == "" || a == nil {
 		return errors.New("NATIVE_BINDING_DEVICE_REQUIRED")
 	}
-	a.DeviceID = d.DeviceID
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if a.launcherExit.Closed() {
+		return ErrNativeExecutionStopped
+	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	old := r.agents[d.DeviceID]
-	if old != nil && old != a {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		if err := old.Close(ctx); err != nil {
+	if old == a {
+		r.mu.Unlock()
+		return nil
+	}
+	if a.preparation != nil {
+		a.preparation.adoptForwards(old)
+	}
+	if old != nil {
+		// Preparation holds this device's write lease. Other devices must
+		// still be usable while we wait for the former launcher to exit.
+		delete(r.agents, d.DeviceID)
+		r.mu.Unlock()
+		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := old.release(cleanup)
+		cancel()
+		if err != nil {
 			return err
 		}
+		r.mu.Lock()
 	}
+	defer r.mu.Unlock()
+	if r.agents[d.DeviceID] != nil {
+		return errors.New("NATIVE_BINDING_CHANGED")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if a.launcherExit.Closed() {
+		return ErrNativeExecutionStopped
+	}
+	a.DeviceID = d.DeviceID
+	a.preparationID = d.PreparationID
 	r.agents[d.DeviceID] = a
 	return nil
 }
 
+func (a *Agent) release(ctx context.Context) error {
+	if a.preparation != nil {
+		return a.preparation.release(ctx)
+	}
+	return a.Close(ctx)
+}
+
+// ReleasePreparation detaches exactly the preparation held by the caller.
+// A stale workspace release cannot close a replacement for the same device.
+func (r *AgentRegistry) ReleasePreparation(ctx context.Context, deviceID, preparationID string) error {
+	if deviceID == "" || preparationID == "" {
+		return errors.New("PREPARATION_IDENTITY_REQUIRED")
+	}
+	return r.unbind(ctx, deviceID, preparationID)
+}
+
+// Unbind releases the current binding for callers that own the entire device.
 func (r *AgentRegistry) Unbind(ctx context.Context, deviceID string) error {
+	return r.unbind(ctx, deviceID, "")
+}
+
+func (r *AgentRegistry) unbind(ctx context.Context, deviceID, preparationID string) error {
 	if r == nil || deviceID == "" {
 		return nil
 	}
 	r.mu.Lock()
 	agent := r.agents[deviceID]
-	delete(r.agents, deviceID)
-	r.mu.Unlock()
-	if agent == nil {
+	if agent == nil || preparationID != "" && agent.preparationID != preparationID {
+		r.mu.Unlock()
 		return nil
 	}
-	return agent.Close(ctx)
+	delete(r.agents, deviceID)
+	r.mu.Unlock()
+	return agent.release(ctx)
+}
+
+// Close lets each provider shut down its own resources in order. Independent
+// devices share the host shutdown deadline. StopAll covers any other children.
+func (r *AgentRegistry) Close(ctx context.Context) error {
+	r.mu.Lock()
+	agents := r.agents
+	r.agents = make(map[string]*Agent)
+	r.mu.Unlock()
+
+	results := make(chan error, len(agents))
+	for _, agent := range agents {
+		go func() { results <- agent.release(ctx) }()
+	}
+	var result error
+	for range agents {
+		result = errors.Join(result, <-results)
+	}
+	return errors.Join(result, r.Processes.StopAll(ctx))
 }
 
 func (r *AgentRegistry) Execute(ctx context.Context, d contracts.Device, command contracts.NativeCommand) (contracts.NativeExecutionReply, error) {
@@ -1005,9 +1098,6 @@ func (r *AgentRegistry) Observe(ctx context.Context, d contracts.Device, project
 		var result RawObservation
 		request := contracts.NativeObservationRequest{SessionID: device.SessionID, Projection: projection, FollowForeground: options.FollowForeground}
 		err = agent.Call(ctx, "observe", request, &result)
-		if err == nil && result.Projection != projection {
-			err = observationFailure(observationResponseInvalid, errors.New("NATIVE_OBSERVATION_PROJECTION_MISMATCH"))
-		}
 		return result, err
 	}
 	result, err := observe(d)
@@ -1070,11 +1160,15 @@ func (r *AgentRegistry) ObserveCandidate(ctx context.Context, d contracts.Device
 		if err = agent.Call(ctx, "candidate", request, &result); err != nil {
 			return RawObservation{}, err
 		}
-		return RawObservation{
+		frame := RawObservation{
 			Projection: contracts.ObserveTree, CaptureSeq: result.CaptureSeq, SessionID: result.SessionID,
 			AppContext: result.AppContext, Viewport: result.Viewport, Tree: result.Tree, TreeStructure: result.TreeStructure,
 			TreeComplete: &result.TreeComplete, KeyboardVisible: result.KeyboardVisible,
-		}, nil
+		}
+		if err := ValidateObservation(frame, device); err != nil {
+			return RawObservation{}, observationFailure(observationResponseInvalid, err)
+		}
+		return frame, nil
 	}
 	result, err := observe(d)
 	if err == nil {

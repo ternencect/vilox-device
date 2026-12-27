@@ -29,15 +29,16 @@ internal data class TouchRect(val left: Int, val top: Int, val right: Int, val b
 internal class TouchGeometry(
     private val windowId: Int,
     windows: List<CaptureWindow>,
-    width: Int,
-    height: Int,
+    private val width: Int,
+    private val height: Int,
 ) {
+    private val owner: CaptureWindow
     private val reachable: List<TouchRect>
     init {
         require(width > 0 && height > 0 && windows.size in 1..128)
         require(windows.map { it.id }.distinct().size == windows.size)
         require(windows.all { window -> window.touchRegion.size <= 1024 && window.touchRegion.all { it.nonempty } })
-        val owner = windows.single { it.id == windowId }
+        owner = windows.single { it.id == windowId }
         NativePreflight.require(owner.exactTouchRegion && owner.touchRegion.isNotEmpty(), NativePreflight.Code.OWNED_TOUCH_REGION_UNAVAILABLE)
         // Screenshot and the current injection sink both address the default display.
         NativePreflight.require(owner.displayId == 0, NativePreflight.Code.INPUT_DISPLAY_UNAVAILABLE)
@@ -55,6 +56,14 @@ internal class TouchGeometry(
             }
         }
         reachable = remaining
+    }
+
+    // Every admitted point and path was computed in this union. Invalidate
+    // the route on an overlay or a moved window without relocating the hit.
+    fun sameRouting(windows: List<CaptureWindow>): Boolean {
+        val live = windows.singleOrNull { it.id == windowId } ?: return false
+        return owner.focused && live.focused && live.type == owner.type && live.bounds == owner.bounds &&
+            reachable == TouchGeometry(windowId, windows, width, height).reachable
     }
 
     fun contains(x: Double, y: Double): Boolean = reachable.any { it.contains(x, y) }

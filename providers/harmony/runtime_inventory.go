@@ -396,62 +396,72 @@ func (p *Provider) hdcInventory(ctx context.Context) (providers.Discovery, map[s
 	if err != nil {
 		return providers.Discovery{}, nil, err
 	}
-	return parseHDCTargets(raw)
-}
-
-func parseHDCTargets(raw []byte) (providers.Discovery, map[string]bool, error) {
+	rows, err := parseHDCTargets(raw)
+	if err != nil {
+		return providers.Discovery{}, nil, err
+	}
 	report := providers.Discovery{Devices: []contracts.Device{}, Failures: []providers.DiscoveryFailure{}}
 	local := map[string]bool{}
-	text := strings.TrimSpace(string(raw))
-	if text == "" {
-		return report, nil, errors.New("HARMONY_HDC_INVENTORY_INVALID")
-	}
-	seen := map[string]bool{}
-	// providers.Run already strips the hdc client's own stdout warning lines.
-	lines := strings.Split(text, "\n")
-	if len(lines) == 1 {
-		// The official client emits "[Empty]\r\thdc" when no targets exist.
-		fields := strings.Fields(lines[0])
-		if (len(fields) == 1 && fields[0] == "[Empty]") || (len(fields) == 2 && fields[0] == "[Empty]" && fields[1] == "hdc") {
-			return report, local, nil
-		}
-	}
-	for _, line := range lines {
-		fields := strings.Fields(line)
-		// Official HDC adds its literal identifier as a fifth column. Both
-		// installed SDK formats describe the same four connection facts.
-		if len(fields) != 4 && (len(fields) != 5 || fields[4] != "hdc") {
-			return providers.Discovery{}, nil, errors.New("HARMONY_HDC_INVENTORY_INVALID")
-		}
-		if fields[0] == "" || seen[fields[0]] || strings.ContainsAny(fields[0], "\x00\r\n") {
-			return providers.Discovery{}, nil, errors.New("HARMONY_HDC_INVENTORY_INVALID")
-		}
-		seen[fields[0]] = true
-		carrier := "unknown"
-		switch fields[1] {
-		case "USB":
-			carrier = "usb"
-		case "TCP":
-			carrier = "network"
-		case "UART":
-		default:
-			return providers.Discovery{}, nil, errors.New("HARMONY_HDC_INVENTORY_INVALID")
-		}
-		if fields[2] != "Connected" {
+	for _, row := range rows {
+		if row.state != "Connected" {
 			code := "HARMONY_TARGET_NOT_CONNECTED"
-			if fields[2] == "Unauthorized" {
+			if row.state == "Unauthorized" {
 				code = "HARMONY_TARGET_UNAUTHORIZED"
 			}
-			report.Failures = append(report.Failures, providers.DiscoveryFailure{Kind: "unknown", DebugTarget: fields[0], Source: "hdc", Code: code, Message: code})
+			report.Failures = append(report.Failures, providers.DiscoveryFailure{Kind: "unknown", DebugTarget: row.target, Source: "hdc", Code: code, Message: code})
 			continue
 		}
-		local[fields[0]] = fields[3] == "localhost"
+		local[row.target] = row.local
 		// HDC reports the carrier, not the hardware kind. Discover classifies it
 		// after the shared hardware udid probe: the owned emulator process owns
 		// loopback TCP, while a USB serial or a remote TCP endpoint is physical.
-		report.Devices = append(report.Devices, contracts.Device{Platform: "harmony", Kind: "unknown", Architectures: []string{}, DebugTarget: fields[0], PlatformIdentityRef: "harmony:" + fields[0], Epoch: "1",
+		report.Devices = append(report.Devices, contracts.Device{Platform: "harmony", Kind: "unknown", Architectures: []string{}, DebugTarget: row.target, PlatformIdentityRef: "harmony:" + row.target, Epoch: "1",
 			Readiness: map[string]contracts.Readiness{"debug": {Status: "unknown", Basis: "connected HDC carrier observed; native preparation and runtime kind remain separate"}, "program": {Status: "unknown", Basis: "not yet probed"}, "native": {Status: "unknown", Basis: "not yet probed"}, "proxy": {Status: "unknown", Basis: "independent traffic configuration"}},
-			Presence:  contracts.DevicePresence{Carriers: []contracts.DeviceCarrier{{DebugTarget: fields[0], Kind: carrier, State: "available"}}}, Capabilities: map[string]contracts.Capability{}})
+			Presence:  contracts.DevicePresence{Carriers: []contracts.DeviceCarrier{{DebugTarget: row.target, Kind: row.carrier, State: "available"}}}, Capabilities: map[string]contracts.Capability{}})
 	}
 	return report, local, nil
+}
+
+type hdcTarget struct {
+	target, carrier, state string
+	local                  bool
+}
+
+func parseHDCTargets(raw []byte) ([]hdcTarget, error) {
+	invalid := errors.New("HARMONY_HDC_INVENTORY_INVALID")
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	rows := make([]hdcTarget, 0, len(lines))
+	seen := map[string]bool{}
+	for _, line := range lines {
+		fields := strings.Fields(line)
+		// Some clients append their literal identifier even to an empty table.
+		if (len(fields) == 2 || len(fields) == 5) && fields[len(fields)-1] == "hdc" {
+			fields = fields[:len(fields)-1]
+		}
+		if len(lines) == 1 && len(fields) == 1 && fields[0] == "[Empty]" {
+			return rows, nil
+		}
+		if len(fields) != 4 || fields[0] == "[Empty]" || seen[fields[0]] || strings.ContainsRune(fields[0], 0) {
+			return nil, invalid
+		}
+		seen[fields[0]] = true
+		row := hdcTarget{target: fields[0], state: fields[2], local: fields[3] == "localhost"}
+		switch fields[1] {
+		case "USB":
+			row.carrier = "usb"
+		case "TCP":
+			row.carrier = "network"
+		case "UART":
+			row.carrier = "unknown"
+		default:
+			return nil, invalid
+		}
+		switch row.state {
+		case "Connected", "Unauthorized", "Ready", "Offline", "Unknown":
+			rows = append(rows, row)
+		default:
+			return nil, invalid
+		}
+	}
+	return rows, nil
 }

@@ -65,7 +65,9 @@ interface DispatchInput {
   durationMs?: number; speedPxPerSecond?: number;
 }
 interface OperationCompletion { status: string; code: string; }
-interface EditorState { node: UINode; clipboardPoint?: NativePoint; layout: LayoutSnapshot; }
+interface EditorState { node: UINode; layout: LayoutSnapshot; }
+interface ClipboardGuard { text: string; windowId: string; }
+interface EditorWrite { expected: string; clipboard?: ClipboardGuard; }
 interface PasteTarget { point: NativePoint; target: CapturedTarget; key: string; }
 export class NativeExecutor implements ActPort {
   private driver: UiTestBackend;
@@ -465,7 +467,7 @@ export class NativeExecutor implements ActPort {
     return { frame: source, node: expected, identity: identity };
   }
   private async admitCoordinates(targets: Array<CapturedTarget>, command: NativeCommand, task: ExecutionTask,
-    paste?: PasteTarget): Promise<void> {
+    paste?: PasteTarget): Promise<LayoutSnapshot> {
     const source = targets[0].frame;
     const started = actNow(); let layoutCompleted = false; let layoutMs: number | undefined; let admitted = false;
     const timing = new ActStageTimer();
@@ -503,6 +505,7 @@ export class NativeExecutor implements ActPort {
         }
       }
       admitted = true;
+      return layout;
     } finally {
       const lastStage = timing.current(); timing.stop();
       this.diagnostic('VILOX_COORDINATE_ADMISSION ' + JSON.stringify({ requestId: command.requestId,
@@ -820,10 +823,10 @@ export class NativeExecutor implements ActPort {
     // Readback admits no further key. Enter/Tab may legitimately blur, disable
     // or move this same target; its identity and value representation remain.
   }
-  private async validateActTargetIdentity(command: NativeCommand, task: ExecutionTask, frame: NodeFrame,
-    timing: ActStageTimer): Promise<void> {
+  private async validateDispatchTarget(command: NativeCommand, task: ExecutionTask, frame: NodeFrame,
+    timing: ActStageTimer, editor?: EditorWrite, admitted?: LayoutSnapshot): Promise<NativePoint | undefined> {
     const identity = this.actTargetIdentity;
-    if (identity === undefined) { return; }
+    const typing = command.operation === 'type';
     const selector = (command.params as Params).selector;
     if (selector === undefined) { throw new ActFailure('TARGET_FACT_UNAVAILABLE'); }
     let retainedIndex = -1;
@@ -839,8 +842,13 @@ export class NativeExecutor implements ActPort {
     const retained = frame.identities[retainedIndex];
     let layout: LayoutSnapshot;
     try {
-      layout = await this.layout(frame.app, frame.sequence, frame.width, frame.height,
-        LayoutReadPurpose.Screen, undefined, timing, 'targetIdentity', task.deadline);
+      // The IME can cover a focused field completely. Only a pointer or a
+      // screen-bound identity needs merged geometry. Reuse the final paste
+      // guard's layout so every fact comes from the same sample.
+      const purpose = editor !== undefined && editor.clipboard === undefined && identity === undefined ?
+        LayoutReadPurpose.Editor : LayoutReadPurpose.Screen;
+      layout = admitted ?? await this.layout(frame.app, frame.sequence, frame.width, frame.height,
+        purpose, undefined, timing, 'targetIdentity', task.deadline, editor?.clipboard?.text);
     } catch (error) {
       if (error instanceof ExecutionStopped || error instanceof ExecutionAdmissionFailure ||
           error instanceof NativeReadAbandoned) {
@@ -858,10 +866,29 @@ export class NativeExecutor implements ActPort {
       }
     }
     if (matches !== 1 || match === undefined) { throw new ActFailure('TARGET_FACT_UNAVAILABLE'); }
-    validateNativeTargetIdentity(match, identity);
+    if (identity !== undefined) { validateNativeTargetIdentity(match, identity); }
+    if (typing) {
+      const original = frame.nodes[retainedIndex];
+      if (match.id !== original.id || match.class !== original.class || match.package !== frame.app ||
+          match.enabled !== true || match.editable !== true) { throw new ActFailure('TARGET_FACT_UNAVAILABLE'); }
+      if (editor === undefined) {
+        // Only the component click that acquires focus may target a blurred editor.
+        if (match.visible !== true) { throw new ActFailure('TARGET_NOT_VISIBLE'); }
+      } else if (match.text !== editor.expected || match.focused !== true ||
+          layout.nodes.some((node: UINode): boolean => node !== match && node.editable === true && node.focused === true)) {
+        throw new ActFailure('TARGET_FACT_UNAVAILABLE');
+      }
+    } else if (command.operation === 'key' && match.focused !== true) {
+      throw new ActFailure('TARGET_FACT_UNAVAILABLE');
+    }
+    if (editor?.clipboard !== undefined && layout.clipboard?.windowId !== editor.clipboard.windowId) {
+      throw new ActFailure('TARGET_FACT_UNAVAILABLE');
+    }
+    return layout.clipboard?.point;
   }
-  private async dispatchCurrent(command: NativeCommand, task: ExecutionTask, frame: NodeFrame, action: () => Promise<void>,
-    coordinateTargets?: Array<CapturedTarget>, input?: DispatchInput, paste?: PasteTarget): Promise<void> {
+  private async dispatchCurrent(command: NativeCommand, task: ExecutionTask, frame: NodeFrame,
+    action: (candidate?: NativePoint) => Promise<void>, coordinateTargets?: Array<CapturedTarget>, input?: DispatchInput,
+    paste?: PasteTarget, editor?: EditorWrite): Promise<void> {
     const started = actNow(); const timing = new ActStageTimer();
     let sdkStarted = false; let sdkCompleted = false; let completed = false; let failedStage: string | undefined;
     let sizeReadStartMs: number | undefined; let sizeReadEndMs: number | undefined;
@@ -895,20 +922,29 @@ export class NativeExecutor implements ActPort {
         completedEffects: task.completedEffects, inputInFlight: task.inFlight }));
     };
     try {
-      if (command.operation === 'key' && (command.params as Params).selector !== undefined) {
-        timing.start('focusedKeyGuard');
-        await this.focusedKeyState(command, task, frame, false);
-      }
-      if (coordinateTargets !== undefined && coordinateTargets.length > 0) {
-        timing.start('coordinateGuard'); await this.admitCoordinates(coordinateTargets, command, task, paste);
-        coordinateTargetsAdmitted = true;
-      }
       timing.start('displaySize'); sizeReadStartMs = actNow();
       const size = await this.driver.getDisplaySize();
       sizeReadEndMs = actNow(); sampledSize = [size.x, size.y];
       timing.start('rotation'); rotationReadStartMs = actNow();
       const rotation = await this.driver.getDisplayRotation();
       rotationReadEndMs = actNow(); sampledRotation = rotation;
+      if (frame.width !== size.x || frame.height !== size.y || frame.rotation !== rotation) { throw new NativeTargetChanged('native context changed before dispatch'); }
+      this.session.check(task);
+      if (command.operation === 'key' && params.selector !== undefined) {
+        timing.start('focusedKeyGuard');
+        await this.focusedKeyState(command, task, frame, false);
+      }
+      let admitted: LayoutSnapshot | undefined;
+      if (coordinateTargets !== undefined && coordinateTargets.length > 0) {
+        timing.start('coordinateGuard');
+        admitted = await this.admitCoordinates(coordinateTargets, command, task, paste);
+        coordinateTargetsAdmitted = true;
+      }
+      let candidate: NativePoint | undefined;
+      if (this.actTargetIdentity !== undefined || command.operation === 'type') {
+        timing.start('targetIdentity');
+        candidate = await this.validateDispatchTarget(command, task, frame, timing, editor, admitted);
+      }
       // Match focus and bundle in one current SDK window inventory, after
       // geometry reads and immediately before dispatch. A getter on an older
       // window handle would refresh the same inventory again.
@@ -917,18 +953,13 @@ export class NativeExecutor implements ActPort {
       focusedWindowReadEndMs = actNow(); focusedWindowFound = window !== null;
       timing.start('contextGuard');
       if (!window) { throw new NativeTargetChanged('focused native window unavailable before dispatch'); }
-      if (frame.width !== size.x || frame.height !== size.y || frame.rotation !== rotation) { throw new NativeTargetChanged('native context changed before dispatch'); }
       contextAdmitted = true;
-      if (this.actTargetIdentity !== undefined) {
-        timing.start('targetIdentity');
-        await this.validateActTargetIdentity(command, task, frame, timing);
-      }
       timing.start('stepAdmission');
       await this.session.step(task, (): Promise<void> => {
         const callStarted = actNow();
         let pending: Promise<void>;
         try {
-          pending = action();
+          pending = action(candidate);
         } catch (error) {
           sdkCode = nativeSDKCode(error as Object); failedStage = 'sdk';
           throw error as Error;
@@ -1024,7 +1055,7 @@ export class NativeExecutor implements ActPort {
       if (!params.replace) {
         await this.dispatchCurrent(command, task, frame,
           () => this.driver.triggerCombineKeys(keyCode.KeyCode.KEYCODE_CTRL_LEFT, keyCode.KeyCode.KEYCODE_MOVE_END),
-          undefined, { api: 'Driver.triggerCombineKeys', coordinateSpace: 'focused_editor' });
+          undefined, { api: 'Driver.triggerCombineKeys', coordinateSpace: 'focused_editor' }, undefined, { expected: prefix });
         state = await this.editorState(captured, command, task);
         this.requireFocusedEditor(state);
       }
@@ -1033,10 +1064,10 @@ export class NativeExecutor implements ActPort {
         const paste = await this.pasteTarget(captured, command, task, editor);
         const point = paste.point;
         await this.dispatchCurrent(command, task, frame, () => this.driver.pasteFocusedText(text, point),
-          [paste.target], { api: 'Driver.inputText', coordinateSpace: 'display_px', points: [[point.x, point.y]] }, paste);
+          [paste.target], { api: 'Driver.inputText', coordinateSpace: 'display_px', points: [[point.x, point.y]] }, paste, { expected: prefix });
       } else {
         await this.dispatchCurrent(command, task, frame, () => this.driver.inputFocusedText(text, task.deadline),
-          undefined, { api: 'uitest.uiInput.text', coordinateSpace: 'focused_editor' });
+          undefined, { api: 'uitest.uiInput.text', coordinateSpace: 'focused_editor' }, undefined, { expected: prefix });
       }
       await this.waitForChange(insertToken, () => this.session.check(task), task);
       if (verifyInput) {
@@ -1072,39 +1103,50 @@ export class NativeExecutor implements ActPort {
     const actual = matches[0];
     if (actual.id !== captured.node.id || actual.class !== captured.node.class || actual.editable !== true ||
         typeof actual.text !== 'string') { throw new ActFailure('TARGET_FACT_UNAVAILABLE'); }
-    return { node: actual, clipboardPoint: layout.clipboardPoint, layout: layout };
+    return { node: actual, layout: layout };
   }
   private async clearFocusedEditor(captured: CapturedTarget, command: NativeCommand, task: ExecutionTask,
-    prior: EditorState, clipboardText?: string): Promise<EditorState | undefined> {
-    this.requireFocusedEditor(prior);
+    prior: EditorState, clipboard?: ClipboardGuard): Promise<EditorState | undefined> {
+    const guard: EditorWrite = { expected: this.requireFocusedEditor(prior).text, clipboard: clipboard };
+    await this.dispatchCurrent(command, task, captured.frame,
+      () => this.driver.triggerCombineKeys(keyCode.KeyCode.KEYCODE_CTRL_LEFT, keyCode.KeyCode.KEYCODE_A),
+      undefined, { api: 'Driver.triggerCombineKeys', coordinateSpace: 'focused_editor' }, undefined, guard);
     const clearToken = await this.driver.changeToken();
-    await this.dispatchCurrent(command, task, captured.frame, async () => {
-      await this.driver.triggerCombineKeys(keyCode.KeyCode.KEYCODE_CTRL_LEFT, keyCode.KeyCode.KEYCODE_A);
-      await this.driver.triggerKey(keyCode.KeyCode.KEYCODE_DEL);
-    }, undefined, { api: 'Driver.triggerKey', coordinateSpace: 'focused_editor' });
+    await this.dispatchCurrent(command, task, captured.frame, () => this.driver.triggerKey(keyCode.KeyCode.KEYCODE_DEL),
+      undefined, { api: 'Driver.triggerKey', coordinateSpace: 'focused_editor' }, undefined, guard);
     await this.waitForChange(clearToken, () => this.session.check(task), task);
-    const state = await this.editorState(captured, command, task, clipboardText);
+    const state = await this.editorState(captured, command, task);
     return state.node.text.length === 0 ? state : undefined;
   }
   private async commitClipboardCandidate(captured: CapturedTarget, command: NativeCommand, task: ExecutionTask,
     prefix: string, inserted: string, expected: string): Promise<void> {
     const replaces = (command.params as Params).replace === true;
-    let state = await this.editorState(captured, command, task, inserted);
-    if (state.node.text === expected || state.clipboardPoint === undefined || !state.node.focused || !state.node.enabled) { return; }
+    let state = await this.editorState(captured, command, task);
+    if (state.node.text === expected || !state.node.focused || !state.node.enabled) { return; }
+    // The full window inventory can confirm a covered editor's value, but
+    // only the merged display can identify a visible keyboard candidate.
+    const frame = captured.frame;
+    const screen = await this.layout(frame.app, frame.sequence, frame.width, frame.height,
+      LayoutReadPurpose.Screen, undefined, undefined, 'clipboard', task.deadline, inserted);
+    this.session.check(task);
+    if (screen.clipboard === undefined) { return; }
+    const clipboard: ClipboardGuard = { text: inserted, windowId: screen.clipboard.windowId };
     if (replaces && state.node.text.length > 0) {
-      const cleared = await this.clearFocusedEditor(captured, command, task, state, inserted);
+      const cleared = await this.clearFocusedEditor(captured, command, task, state, clipboard);
       if (cleared === undefined) { throw new ActFailure('VERIFY_FAILED'); }
       state = cleared;
     }
-    const point = state.clipboardPoint;
-    if (point === undefined || !state.node.focused || !state.node.enabled || state.node.text !== prefix) { return; }
+    if (!state.node.focused || !state.node.enabled || state.node.text !== prefix) { return; }
     const token = await this.driver.changeToken();
-    await this.dispatchCurrent(command, task, captured.frame, () => this.driver.click(point.x, point.y),
-      undefined, { api: 'Driver.click', coordinateSpace: 'clipboard_candidate', points: [[point.x, point.y]] });
+    const input: DispatchInput = { api: 'Driver.click', coordinateSpace: 'display_px' };
+    await this.dispatchCurrent(command, task, captured.frame, (point?: NativePoint): Promise<void> => {
+      if (point === undefined) { throw new ActFailure('TARGET_FACT_UNAVAILABLE'); }
+      input.points = [[point.x, point.y]];
+      return this.driver.click(point.x, point.y);
+    }, undefined, input, undefined, { expected: prefix, clipboard: clipboard });
     await this.waitForChange(token, () => this.session.check(task), task);
   }
-  private async editorState(captured: CapturedTarget, command: NativeCommand, task: ExecutionTask,
-    clipboardText?: string): Promise<EditorState> {
+  private async editorState(captured: CapturedTarget, command: NativeCommand, task: ExecutionTask): Promise<EditorState> {
     const current = (): void => this.session.check(task);
     const started = actNow();
     let layout: LayoutSnapshot;
@@ -1113,7 +1155,7 @@ export class NativeExecutor implements ActPort {
       const token = await this.driver.changeToken();
       try {
         layout = await this.layout(captured.frame.app, captured.frame.sequence, captured.frame.width,
-          captured.frame.height, LayoutReadPurpose.Editor, undefined, undefined, 'layout', task.deadline, clipboardText);
+          captured.frame.height, LayoutReadPurpose.Editor, undefined, undefined, 'layout', task.deadline);
         current();
         break;
       } catch (error) {

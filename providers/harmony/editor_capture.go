@@ -37,9 +37,20 @@ type harmonyBootstrap struct {
 type editorCaptureService struct {
 	lastClearLayout time.Time // guarded by Provider.editorMu
 	server          *http.Server
+	cancel          context.CancelFunc
 	lane            sync.Mutex
-	route           editorCarrier
-	target          string
+	device          contracts.Device
+	preparationID   string
+	route           harmonyReverseRoute
+
+	// A preparation and WLAN republish hold this lock while publishing
+	// resources. Removal detaches this exact service before releasing them.
+	mu              sync.Mutex
+	closed          bool
+	editorPublished bool
+	bridge          *uiTestBridge
+	material        string
+	launcher        string
 }
 type editorCaptureRequest struct {
 	PreparationID string              `json:"preparationId"`
@@ -66,24 +77,9 @@ type editorCaptureReply struct {
 	AbilityList   *string                  `json:"abilityList,omitempty"`
 	Failure       *editorCaptureDiagnostic `json:"editorFailure,omitempty"`
 }
-type editorCaptureJob struct {
-	PreparationID string `json:"preparationId"`
-	DeviceID      string `json:"deviceId"`
-	Nonce         string `json:"nonce"`
-	ExitCode      *int   `json:"exitCode,omitempty"`
-}
-
-func editorJobRoot(job editorCaptureJob) string {
-	return "/data/local/tmp/vilox-editor-" + job.PreparationID + "-" + job.Nonce
-}
-func editorJobsDir(p *Provider, r contracts.PreparationRecord) string {
-	return filepath.Join(providers.PreparationDir(p.Registry, r), "editor-jobs")
-}
-
 type editorCarrier struct {
 	hostAddress string
-	deviceNode  string
-	hostNode    string
+	harmonyReverseRoute
 }
 
 func (p *Provider) editorForward(r contracts.PreparationRecord) (editorCarrier, error) {
@@ -97,8 +93,9 @@ func (p *Provider) editorForward(r contracts.PreparationRecord) (editorCarrier, 
 	}
 	return editorCarrier{
 		hostAddress: "127.0.0.1:" + strconv.Itoa(host),
-		deviceNode:  "tcp:" + strconv.Itoa(remote),
-		hostNode:    "tcp:" + strconv.Itoa(host),
+		harmonyReverseRoute: harmonyReverseRoute{
+			target: r.BaseDevice.DebugTarget, deviceNode: "tcp:" + strconv.Itoa(remote), hostNode: "tcp:" + strconv.Itoa(host),
+		},
 	}, nil
 }
 
@@ -110,62 +107,6 @@ func (p *Provider) editorPorts(ctx context.Context, d contracts.Device) (map[int
 	return proxyroute.TCPPorts(raw)
 }
 
-func (p *Provider) editorForwardPresent(ctx context.Context, target string, route editorCarrier) (bool, error) {
-	mappings, err := p.proxyInventory(ctx, target)
-	if err != nil {
-		return false, err
-	}
-	return proxyroute.ReverseMatch(mappings, target, route.deviceNode, route.hostNode)
-}
-
-func (p *Provider) dispatchEditorForward(ctx context.Context, target string, route editorCarrier) error {
-	_, err := providers.Run(ctx, providers.Command{Tool: p.Tool, Args: []string{"-t", target, "rport", route.deviceNode, route.hostNode}, Timeout: 10 * time.Second})
-	return err
-}
-
-func (p *Provider) openEditorForward(ctx context.Context, r contracts.PreparationRecord) error {
-	route, err := p.editorForward(r)
-	if err != nil {
-		return err
-	}
-	if err := p.clearEditorForwards(ctx, r); err != nil {
-		return err
-	}
-	present, err := p.editorForwardPresent(ctx, r.BaseDevice.DebugTarget, route)
-	if err != nil {
-		return err
-	}
-	if present {
-		return errors.New("HARMONY_EDITOR_FORWARD_ALREADY_PRESENT")
-	}
-	return p.dispatchEditorForward(ctx, r.BaseDevice.DebugTarget, route)
-}
-
-// The editor listener and its port allocation outlive a WLAN reassociation.
-func (p *Provider) publishEditorRoute(ctx context.Context, d contracts.Device) error {
-	p.editorMu.Lock()
-	service := p.editorServices[d.DeviceID]
-	p.editorMu.Unlock()
-	if service == nil || service.target != d.DebugTarget {
-		return errors.New("HARMONY_EDITOR_BINDING_INVALID")
-	}
-	present, err := p.editorForwardPresent(ctx, service.target, service.route)
-	if err != nil || present {
-		return err
-	}
-	if err := p.dispatchEditorForward(ctx, service.target, service.route); err != nil {
-		return err
-	}
-	present, err = p.editorForwardPresent(ctx, service.target, service.route)
-	if err != nil {
-		return err
-	}
-	if !present {
-		return errors.New("HARMONY_EDITOR_FORWARD_MISSING")
-	}
-	return nil
-}
-
 func (p *Provider) configureEditor(ctx context.Context, r contracts.PreparationRecord, bootstrap providers.NativeBootstrap) (map[string]any, error) {
 	host, err := providers.FreePort()
 	if err != nil {
@@ -174,6 +115,21 @@ func (p *Provider) configureEditor(ctx context.Context, r contracts.PreparationR
 	ports, err := p.editorPorts(ctx, r.BaseDevice)
 	if err != nil {
 		return nil, err
+	}
+	rows, err := p.proxyInventory(ctx, r.BaseDevice.DebugTarget)
+	if err != nil {
+		return nil, err
+	}
+	hostNode := "tcp:" + strconv.Itoa(host)
+	for _, row := range rows {
+		// Exclude both device listeners and ambiguous endpoint pairs.
+		if (row.Direction != "reverse" || row.Target != r.BaseDevice.DebugTarget) && row.Second != hostNode {
+			continue
+		}
+		if port, ok := strings.CutPrefix(row.First, "tcp:"); ok {
+			n, _ := strconv.Atoi(port) // HDCInventory already validated the port.
+			ports[n] = true
+		}
 	}
 	devicePort := 0
 	for candidate := editorDevicePortFirst; candidate <= editorDevicePortLast; candidate++ {
@@ -200,80 +156,31 @@ func (p *Provider) configureEditor(ctx context.Context, r contracts.PreparationR
 	return map[string]any{"harmonyEditorHostPort": host, "harmonyEditorDevicePort": devicePort}, nil
 }
 
-func (p *Provider) clearEditorForwards(ctx context.Context, r contracts.PreparationRecord) error {
-	rows, err := p.proxyInventory(ctx, r.BaseDevice.DebugTarget)
-	if err != nil {
-		return err
-	}
-	for _, row := range rows {
-		port, ok := strings.CutPrefix(row.First, "tcp:")
-		if !ok || row.Target != r.BaseDevice.DebugTarget || row.Direction != "reverse" {
-			continue
-		}
-		number, err := strconv.Atoi(port)
-		if err != nil || number < editorDevicePortFirst || number > editorDevicePortLast {
-			continue
-		}
-		if _, err := providers.Run(ctx, providers.Command{Tool: p.Tool, Args: []string{"-t", r.BaseDevice.DebugTarget, "fport", "rm", row.First, row.Second}, Timeout: 10 * time.Second}); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (p *Provider) startEditorService(r contracts.PreparationRecord) error {
 	route, err := p.editorForward(r)
 	if err != nil {
 		return err
 	}
-	service := &editorCaptureService{route: route, target: r.BaseDevice.DebugTarget}
+	listener, err := net.Listen("tcp4", route.hostAddress)
+	if err != nil {
+		return err
+	}
+	lifetime, cancel := context.WithCancel(context.Background())
+	service := &editorCaptureService{device: r.BaseDevice, preparationID: r.PreparationID, route: route.harmonyReverseRoute, cancel: cancel}
 	service.server = &http.Server{ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 3 * time.Second,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) { p.serveEditorCapture(service, r, w, request) })}
+		BaseContext: func(net.Listener) context.Context { return lifetime },
+		Handler:     http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) { p.serveEditorCapture(service, r, w, request) })}
 	p.editorMu.Lock()
+	defer p.editorMu.Unlock()
 	if p.editorServices == nil {
 		p.editorServices = map[string]*editorCaptureService{}
 	}
-	if previous, exists := p.editorServices[r.DeviceID]; exists {
-		delete(p.editorServices, r.DeviceID)
-		p.editorMu.Unlock()
-		p.stopEditorService(context.Background(), previous)
-		p.editorMu.Lock()
+	if p.editorServices[r.PreparationID] != nil {
+		cancel()
+		return errors.Join(errors.New("HARMONY_EDITOR_ALREADY_RUNNING"), listener.Close())
 	}
-	listener, err := net.Listen("tcp4", route.hostAddress)
-	if err != nil {
-		if current, owned := p.editorServices[r.DeviceID]; owned && current == service {
-			delete(p.editorServices, r.DeviceID)
-		}
-		p.editorMu.Unlock()
-		return err
-	}
-	p.editorServices[r.DeviceID] = service
-	p.editorMu.Unlock()
+	p.editorServices[r.PreparationID] = service
 	go func() { _ = service.server.Serve(listener) }()
-	return nil
-}
-
-// stopEditorService closes the host listener and removes the exact reverse
-// mapping this service created. It runs outside editorMu: both operations wait
-// on the device or on in-flight requests and must not serialize unrelated ones.
-func (p *Provider) stopEditorService(ctx context.Context, service *editorCaptureService) {
-	_ = service.server.Close()
-	if service.target != "" {
-		stop, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		_, _ = providers.Run(stop, providers.Command{Tool: p.Tool, Args: []string{"-t", service.target, "fport", "rm", service.route.deviceNode, service.route.hostNode}, Timeout: 10 * time.Second})
-	}
-}
-
-func (p *Provider) Close(ctx context.Context) error {
-	p.editorMu.Lock()
-	services := p.editorServices
-	p.editorServices = nil
-	p.editorMu.Unlock()
-	for _, service := range services {
-		p.stopEditorService(ctx, service)
-	}
-	_ = p.PlatformProvider.ReleaseHarmonyForwards(ctx)
 	return nil
 }
 
@@ -424,65 +331,49 @@ func (p *Provider) captureEditorLayout(ctx context.Context, r contracts.Preparat
 		stage = "request_identity"
 		return
 	}
-	job := editorCaptureJob{PreparationID: r.PreparationID, DeviceID: r.DeviceID, Nonce: hex.EncodeToString(nonce)}
-	dir := editorJobsDir(p, r)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		slog.WarnContext(ctx, "create Harmony editor job directory", "error", err)
+	if !uiTestPreparationID.MatchString(r.PreparationID) {
 		reply.Settled = true
-		stage = "record"
 		return
 	}
-	local := filepath.Join(dir, job.Nonce+".json")
-	raw, _ := json.Marshal(job)
-	if err := persistEditorJob(local, raw); err != nil {
-		slog.WarnContext(ctx, "persist Harmony editor job", "error", err)
+	release, err := p.acquireLayoutDump(ctx, r.BaseDevice)
+	if err != nil {
 		reply.Settled = true
-		stage = "record"
+		stage = "dump"
 		return
 	}
-	remote := editorJobRoot(job)
-	// Keep the exit receipt for interrupted jobs and read it in the same HDC
-	// session as the dump. The layout itself uses the bounded file transport.
-	done := word(remote + "/done")
+	defer release()
+	remote := "/data/local/tmp/vilox-editor-" + r.PreparationID + "-" + hex.EncodeToString(nonce)
+	// The writer and the receiver each leave once. Whichever finishes last
+	// removes the layout. Cancellation can end HDC before the writer exits.
+	leave := editorLayoutLeave(remote)
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if _, err := p.runShellScript(cleanup, r.BaseDevice, leave); err != nil {
+			reply.Settled = false
+			reply.Layout = nil
+			if reply.Failure == nil {
+				stage = "remove"
+			}
+		}
+	}()
 	script := "set -eu\numask 077\nmkdir " + word(remote) + "\n" +
+		"trap " + word(leave) + " EXIT\ntrap 'exit 1' HUP INT TERM\n" +
 		"file=" + word(remote+"/layout.json") + "\n" +
 		"code=0\n/system/bin/uitest dumpLayout -i -p \"$file\" >/dev/null 2>&1 || code=$?\n" +
 		"if [ \"$code\" -eq 0 ]; then\n" + waitForLayoutFile + " || code=$?\nfi\n" +
-		"printf '%s\\n' \"$code\" > " + done + "\nprintf '%s\\n' \"$code\"\n"
+		"printf '%s\\n' \"$code\"\n"
 	stage = "dump"
-	release, err := p.acquireLayoutDump(ctx, r.BaseDevice)
-	if err != nil {
-		// No remote job was dispatched while waiting for the dump slot.
-		reply.Settled = true
-		if err := os.Remove(local); err != nil {
-			stage = "remove"
-		}
-		return
-	}
-	// The layout file and its receipt use the same HDC carrier as the dump.
-	// Keep optional WLAN scans out until this editor read has settled.
-	defer release()
 	output, err := p.runShellScript(ctx, r.BaseDevice, script)
 	if err != nil {
 		return
 	}
+	reply.Settled = true
 	stage = "exit"
 	status, err := parseEditorJobExit(output)
 	if err != nil {
 		return
 	}
-	job.ExitCode = &status
-	defer func() {
-		if err := p.settleEditorJob(ctx, r, job, local); err != nil {
-			reply.Settled = false
-			reply.Layout = nil
-			if reply.Failure == nil {
-				reply.Failure = &editorCaptureDiagnostic{Stage: "remove"}
-			}
-		} else {
-			reply.Settled = true
-		}
-	}()
 	if status != 0 {
 		reply.Failure = &editorCaptureDiagnostic{Stage: "dump", ExitCode: &status}
 		return
@@ -536,30 +427,17 @@ func (p *Provider) readLayoutFile(ctx context.Context, d contracts.Device, remot
 	}
 	return os.ReadFile(path)
 }
-func persistEditorJob(path string, raw []byte) error {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	_, writeErr := file.Write(raw)
-	syncErr := file.Sync()
-	closeErr := file.Close()
-	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
-		return err
-	}
-	dir, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	return errors.Join(dir.Sync(), dir.Close())
+
+// mkdir is atomic even when a cancelled receiver races the remote EXIT trap.
+// No job metadata survives a completed pair.
+func editorLayoutLeave(remote string) string {
+	return "set -eu\ndir=" + word(remote) + "\n" +
+		"if [ -d \"$dir\" ] && ! mkdir \"$dir/finished\" 2>/dev/null; then\n" +
+		"  test -d \"$dir/finished\"\n" +
+		"  rm -f \"$dir/layout.json\"\n" +
+		"  rmdir \"$dir/finished\" \"$dir\"\nfi\n"
 }
-func (p *Provider) editorJobExit(ctx context.Context, r contracts.PreparationRecord, job editorCaptureJob) (int, error) {
-	raw, err := p.runShellScript(ctx, r.BaseDevice, "cat "+word(editorJobRoot(job)+"/done")+" 2>&1")
-	if err != nil {
-		return 0, err
-	}
-	return parseEditorJobExit(raw)
-}
+
 func parseEditorJobExit(raw []byte) (int, error) {
 	text := strings.TrimSpace(string(raw))
 	value, err := strconv.Atoi(text)
@@ -567,23 +445,4 @@ func parseEditorJobExit(raw []byte) (int, error) {
 		return 0, errors.New("HARMONY_EDITOR_EXIT_INVALID")
 	}
 	return value, nil
-}
-func (p *Provider) settleEditorJob(ctx context.Context, r contracts.PreparationRecord, job editorCaptureJob, local string) error {
-	if job.ExitCode == nil {
-		status, err := p.editorJobExit(ctx, r, job)
-		if err != nil {
-			return err
-		}
-		job.ExitCode = &status
-	}
-	if err := writeRunnerReceipt(local, job); err != nil {
-		return err
-	}
-	remote := word(editorJobRoot(job))
-	script := "set -eu\nif [ -e " + remote + " ] || [ -L " + remote + " ]; then\nrm -r " + remote + "\nfi\n"
-	_, err := p.runShellScript(ctx, r.BaseDevice, script)
-	if err != nil {
-		return err
-	}
-	return os.Remove(local)
 }

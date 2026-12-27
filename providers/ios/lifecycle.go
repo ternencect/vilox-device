@@ -9,7 +9,17 @@ import (
 	"time"
 )
 
+// Explicit install and reinstall retain their simulator setup. Batch freshness
+// only replaces the bundle and must preserve the user's privacy decisions.
 func (p *Provider) installBundle(ctx context.Context, d contracts.Device, app, bundle string, run func(context.Context, providers.Command) ([]byte, error)) error {
+	if err := p.coverInstall(ctx, d, bundle, run); err != nil || d.Kind != "simulator" {
+		return err
+	}
+	_, err := run(ctx, providers.Command{Tool: p.Tool, Args: []string{"simctl", "privacy", d.DebugTarget, "grant", "all", app}})
+	return err
+}
+
+func (p *Provider) coverInstall(ctx context.Context, d contracts.Device, bundle string, run func(context.Context, providers.Command) ([]byte, error)) error {
 	identity, simulator, err := iosTarget(d)
 	if err != nil {
 		return err
@@ -21,7 +31,7 @@ func (p *Provider) installBundle(ctx context.Context, d contracts.Device, app, b
 		if _, err := run(ctx, providers.Command{Tool: p.Tool, Args: []string{"simctl", "install", identity, bundle}}); err != nil {
 			return platformInstallError("", err)
 		}
-		return grantSimulatorPrivacy(ctx, p.Tool, identity, app, run)
+		return nil
 	}
 	// The admitted operation owns the deadline, including package preparation.
 	// Do not kill devicectl earlier with a second, adapter-local install timer.
@@ -45,13 +55,6 @@ func (p *Provider) installBundle(ctx context.Context, d contracts.Device, app, b
 	// This command's native completion names the device and installed bundle.
 	// A later inventory read cannot strengthen it and must not erase success
 	// if that unrelated query disconnects or reaches the operation deadline.
-	return nil
-}
-
-func grantSimulatorPrivacy(ctx context.Context, tool, udid, app string, run func(context.Context, providers.Command) ([]byte, error)) error {
-	if _, err := run(ctx, providers.Command{Tool: tool, Args: []string{"simctl", "privacy", udid, "grant", "all", app}}); err != nil {
-		return err
-	}
 	return nil
 }
 
@@ -140,27 +143,13 @@ func (p *Provider) Reset(ctx context.Context, d contracts.Device, r providers.Re
 	return p.resetBundle(ctx, d, r.App, bundle)
 }
 
-// EnsureAppFresh implements providers.AppFreshness for iOS. The artifact's
-// CFBundleVersion is monotonic at build time on this workspace, so on a
-// simulator — where simctl exposes the installed Info.plist — equality is a
-// deterministic identity proof and the transfer is skipped. Any mismatch,
-// including the device carrying a newer build, installs this exact artifact
-// over it: the run's contract is the artifact the workspace resolved, not the
-// newest build the device happens to carry.
-//
-// A physical device has no documented CFBundleVersion channel: devicectl's
-// app inventory reports only the marketing version, which is not a build
-// fingerprint. Rather than guess from a heuristic, freshening on a physical
-// device always runs devicectl's cover install — the platform install is
-// idempotent for identical bits and honest for everything else, at the price
-// of one transfer per device batch. Freshening never uninstalls, so the App's
-// data survives in both cases; only the reinstall reset owns that semantic.
+// Neither a marketing version nor CFBundleVersion identifies the selected
+// bytes. Install once per batch on both carriers, without uninstalling first.
 func (p *Provider) EnsureAppFresh(ctx context.Context, d contracts.Device, appID, artifact string, commands providers.AppCommands) error {
 	if err := providers.ValidateAppRequest(providers.AppRequest{Action: "install", AppID: appID, Artifact: artifact}); err != nil {
 		return providers.RejectApp(err)
 	}
-	_, simulator, err := iosTarget(d)
-	if err != nil {
+	if _, _, err := iosTarget(d); err != nil {
 		return providers.RejectApp(err)
 	}
 	bundle, cleanup, err := artifactBundle(d, artifact)
@@ -171,49 +160,5 @@ func (p *Provider) EnsureAppFresh(ctx context.Context, d contracts.Device, appID
 	if err := p.validateInstallBundle(ctx, d, bundle, appID); err != nil {
 		return providers.RejectApp(err)
 	}
-	artifactInfo, err := p.bundleInfo(ctx, bundle)
-	if err != nil {
-		return providers.RejectApp(err)
-	}
-	if simulator {
-		installed, err := p.simulatorBundleVersion(ctx, d, appID)
-		if err != nil {
-			return err
-		}
-		if installed == artifactInfo.Version {
-			return nil
-		}
-	}
-	return p.installBundle(ctx, d, appID, bundle, commands.Run)
-}
-
-// simulatorBundleVersion reads the installed CFBundleVersion from simctl's
-// listapps plist. An absent App is ordinary state and reports an empty
-// version; anything else — including a shell or decode failure — is an honest
-// error because mistaking an observability failure for absence would silently
-// reinstall over a healthy install.
-func (p *Provider) simulatorBundleVersion(ctx context.Context, d contracts.Device, appID string) (string, error) {
-	raw, err := p.simulator(ctx, d, "listapps")
-	if err != nil {
-		return "", err
-	}
-	raw, err = providers.Run(ctx, providers.Command{Tool: p.plistTool, Args: []string{"-convert", "json", "-o", "-", "-"}, Stdin: raw})
-	if err != nil {
-		return "", err
-	}
-	var entries map[string]struct {
-		ID      string `json:"CFBundleIdentifier"`
-		Version string `json:"CFBundleVersion"`
-	}
-	if contracts.DecodeJSON(raw, &entries) != nil || entries == nil {
-		return "", errors.New("invalid iOS simulator App inventory")
-	}
-	entry, ok := entries[appID]
-	if !ok {
-		return "", nil
-	}
-	if entry.ID != appID {
-		return "", errors.New("invalid iOS simulator App inventory")
-	}
-	return entry.Version, nil
+	return p.coverInstall(ctx, d, bundle, commands.Run)
 }

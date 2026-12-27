@@ -73,7 +73,7 @@ func NewRuntime(root, payloadDir, scrcpy, iosWebInspector string) *Runtime {
 // Close stops every provider child process owned by the registry and closes
 // the Harmony provider's open connections.
 func (r *Runtime) Close(ctx context.Context) error {
-	return errors.Join(r.Registry.Processes.StopAll(ctx), r.harmony.Close(ctx))
+	return errors.Join(r.Registry.Close(ctx), r.harmony.Close(ctx))
 }
 
 // List runs one live discovery across every platform provider. Per-provider

@@ -1,0 +1,6 @@
+// Report the evaluated Android configuration from the Gradle invocation building the APK.
+gradle.projectsEvaluated {
+    def server = gradle.rootProject.project(':server')
+    def agp = server.androidComponents.pluginVersion
+    println "scrcpy-build Gradle${gradle.gradleVersion} AGP${agp.major}.${agp.minor}.${agp.micro} compileSdk${server.android.compileSdk}"
+}

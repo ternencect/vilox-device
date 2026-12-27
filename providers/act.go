@@ -17,14 +17,18 @@ func (r *AgentRegistry) executeAct(ctx context.Context, d contracts.Device, comm
 	}
 	params["protocolVersion"], params["actionId"] = command.ProtocolVersion, command.RequestID
 	params["sessionId"], params["sequence"] = command.SessionID, command.Sequence
-	if command.SessionID != d.SessionID || contracts.Validate("NativeActRequest", params) != nil {
+	if command.SessionID != d.SessionID {
 		return contracts.NativeExecutionReply{}, &TransportError{Cause: errors.New("NATIVE_ACT_REQUEST_INVALID")}
+	}
+	if err := contracts.ValidateActRequest(params, d.Capabilities["act"].ActSupport); err != nil {
+		return contracts.NativeExecutionReply{}, &TransportError{Cause: err}
 	}
 	timeout, ok := contracts.JSONInteger(params["timeoutMs"])
 	if !ok {
 		return contracts.NativeExecutionReply{}, &TransportError{Cause: errors.New("NATIVE_ACT_REQUEST_INVALID")}
 	}
-	if _, err := r.Get(d); err != nil {
+	agent, err := r.Get(d)
+	if err != nil {
 		return contracts.NativeExecutionReply{}, &TransportError{Cause: err}
 	}
 	if err := ctx.Err(); err != nil {
@@ -42,40 +46,13 @@ func (r *AgentRegistry) executeAct(ctx context.Context, d contracts.Device, comm
 		}
 	}
 	params["timeoutMs"] = timeout
-	call := func(device contracts.Device) (contracts.NativeActResult, error) {
-		callAgent, err := r.Get(device)
-		if err != nil {
-			return contracts.NativeActResult{}, err
-		}
-		wire := make(map[string]any, len(params))
-		for name, value := range params {
-			wire[name] = value
-		}
-		wire["sessionId"] = device.SessionID
-		var result contracts.NativeActResult
-		if err := callAgent.Call(ctx, "act", wire, &result); err != nil {
-			return contracts.NativeActResult{}, err
-		}
-		return result, nil
+	// The caller owns the lease and the decision to prepare another session.
+	// Even an unwritten action belongs to this exact session and sequence.
+	var result contracts.NativeActResult
+	if err := agent.Call(ctx, "act", params, &result); err != nil {
+		return contracts.NativeExecutionReply{}, err
 	}
-	result, err := call(d)
-	if err == nil {
-		return ActExecutionReply(command.RequestID, command.SessionID, result)
-	}
-	// The written-bytes boundary is the only honest retry rule for input: an
-	// act whose bytes never left this process provably never reached the
-	// runner's dedup journal, so replaying it against the rebuilt session
-	// cannot double-apply. Anything written is the caller's failure to keep.
-	retryResult := result
-	finalErr := r.recoverAct(ctx, d, err, func(device contracts.Device) error {
-		var retryErr error
-		retryResult, retryErr = call(device)
-		return retryErr
-	})
-	if finalErr == nil {
-		return ActExecutionReply(command.RequestID, retryResult.SessionID, retryResult)
-	}
-	return contracts.NativeExecutionReply{}, finalErr
+	return ActExecutionReply(command.RequestID, command.SessionID, result)
 }
 
 // ActExecutionReply validates and interprets the native result.

@@ -13,9 +13,8 @@ import (
 
 // RunnerDeathRepreparer rebuilds one device's native runner after the
 // transport proves the existing one is gone. The authority owns the actual
-// preparation; the registry only knows how to ask. The returned device carries
-// the new session identity the caller must retry against, because the device
-// snapshot the caller holds is stale the moment the runner is rebuilt.
+// preparation; the registry only knows how to ask. Only opt-in reads
+// may continue with the returned session. Writes never use this callback.
 type RunnerDeathRepreparer func(ctx context.Context, deviceID string) (contracts.Device, error)
 
 // SetRepreparer wires runner-death recovery after construction. The registry
@@ -366,39 +365,11 @@ func recoveryLeaderCanceled(ctx context.Context, err error) bool {
 // the idle-device rebuild can take its own write hold. Inside a run the batch
 // already holds that lease: the rebuild is refused and the original transport
 // failure is returned, leaving the honest verdict to the batch after the
-// cell. Input is never retried here — act goes through recoverAct, which
-// respects the written-bytes boundary.
+// cell. Input recovery belongs to the lease holder.
 func (r *AgentRegistry) retryIdempotent(ctx context.Context, d contracts.Device, cause error, operation func(contracts.Device) error) error {
 	if !runnerDeathForDevice(d, cause) {
 		return cause
 	}
-	device, err := r.recoverRunner(ctx, d, cause)
-	if err != nil {
-		return err
-	}
-	return operation(device)
-}
-
-// recoverAct decides whether a failed input may be retried after a runner
-// rebuild. The boundary is the written-bytes fact the transport already
-// records: an act that never put a byte on the wire provably never reached the
-// runner, so retrying it cannot double-inject the tap. An act whose bytes went
-// out before the answer was lost may already be half-executed on the device;
-// repeating it would double-tap or retype, so that failure is the caller's to
-// surface, never the registry's to retry.
-// Inside a batch the write lease is already held, so a dead runner's refusal
-// keeps the original transport failure: the cell stays failed and its action
-// result unknown, and no input is replayed.
-func (r *AgentRegistry) recoverAct(ctx context.Context, d contracts.Device, cause error, operation func(contracts.Device) error) error {
-	var transport *TransportError
-	if !errors.As(cause, &transport) || transport.Written || !runnerDeathForDevice(d, cause) {
-		return cause
-	}
-	// Runners treat the act's request identity — not the allocated sequence —
-	// as the deduplication key, and a provably unwritten act never reached
-	// that key. Rebuilding the runner starts a fresh session whose journal is
-	// empty, so replaying the exact request cannot double-apply it. Acts that
-	// wrote bytes before dying are never replayed: they may be half-executed.
 	device, err := r.recoverRunner(ctx, d, cause)
 	if err != nil {
 		return err

@@ -7,6 +7,13 @@ import org.json.JSONObject
 internal object NativeNodeFacts {
     val targetFields = listOf("id", "class", "package", "role", "text", "label", "placeholder", "hint", "bounds", "enabled", "visible", "clickable", "editable", "inputProtection", "checked", "selected", "focused", "scrollable")
 
+    fun checkTarget(old: JSONObject, live: JSONObject, fields: List<String>) {
+        if (unavailable(old, fields) || unavailable(live, fields)) throw NativeActAbort("TARGET_FACT_UNAVAILABLE")
+        for (field in fields) {
+            if (value(old, field)?.toString() != value(live, field)?.toString()) throw NativeActAbort("TARGET_NOT_STABLE")
+        }
+    }
+
     fun unavailable(node: JSONObject, fields: Collection<String>): Boolean {
         val unavailable = node.optJSONArray("unavailableFields") ?: return false
         return (0 until unavailable.length()).any { unavailable.getString(it) in fields }

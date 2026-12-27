@@ -212,7 +212,10 @@ export class NativeServer {
           if (unavailable) { throw new NativeReadAbandoned(); }
         } : undefined;
         let stage: RequestStage = RequestStage.Handle;
-        this.handle(first[1], body, current).then(async (result: Object) => {
+        // Internal callers explicitly bind act lifetime to the connection.
+        // A normal HTTP half-close carries no cancellation intent.
+        const cancelled = method === 'act' && readLifetime === 'connection' ? (): boolean => unavailable : undefined;
+        this.handle(first[1], body, current, cancelled).then(async (result: Object) => {
           if (current) { current(); }
           stage = RequestStage.Send;
           await respond('200 OK', result, keep, method === 'observe' && deflate, current);
@@ -259,7 +262,7 @@ export class NativeServer {
       pump();
     });
   }
-  private async handle(path: string, body: string, current?: () => void): Promise<Object> {
+  private async handle(path: string, body: string, current?: () => void, cancelled?: () => boolean): Promise<Object> {
     const readSchema: string | undefined = path === '/v2/observe' ? 'NativeObservationRequest' :
       path === '/v2/app-context' || path === '/v2/default-http-proxy' ? 'NativeSessionRequest' : undefined;
     let request: RequestFields;
@@ -284,7 +287,7 @@ export class NativeServer {
     if (path === '/v2/act') {
       const action = JSON.parse(body) as NativeActRequest;
       this.validator.validate('NativeActRequest', action);
-      return this.runtime.act(action);
+      return this.runtime.act(action, cancelled);
     }
     if (readSchema === undefined) { this.validator.validate('NativeSessionRequest', request); }
     if (path === '/v2/session/status') { return this.runtime.status(request.sessionId); }

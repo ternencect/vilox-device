@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 enum XCTestIssueKind: String {
     case command, lifecycle, read, act, mjpegFrame = "mjpeg_frame"
@@ -232,13 +233,14 @@ final class ExecutionSession {
     private var active: Task?
     private var stopHandler: (() -> Void)?
     private final class Action {
-        let fingerprint: Data
+        let fingerprint: SHA256.Digest
         var result: NativeActResult?
         var waiters: [UUID: (NativeActResult) -> Void] = [:]
-        init(_ fingerprint: Data) { self.fingerprint = fingerprint }
+        init(_ fingerprint: SHA256.Digest) { self.fingerprint = fingerprint }
     }
-    // Session lifetime is the deduplication boundary. Count-based eviction
-    // could make an acknowledged ID executable again after a reconnect.
+    // Same-ID callers receive the original outcome, including requested
+    // captures, for the live session. Retain no request text. Only a stopped,
+    // drained session can discard results without making an ID executable.
     private var actions: [String: Action] = [:]
 
     init(id: String = UUID().uuidString.replacingOccurrences(of: "-", with: ""),
@@ -278,7 +280,7 @@ final class ExecutionSession {
         return .accepted(task)
     }
 
-    func beginAct(_ request: NativeActRequest, fingerprint: Data,
+    func beginAct(_ request: NativeActRequest, fingerprint: SHA256.Digest,
                   trace: String = "",
                   completion: @escaping (NativeActResult) -> Void) -> Task? {
         lock.lock()
@@ -293,6 +295,7 @@ final class ExecutionSession {
             else { prior.waiters[UUID()] = completion; lock.unlock() }
             return nil
         }
+        guard state != "stopped" else { lock.unlock(); completion(rejected("SESSION_STOPPING")); return nil }
         let record = Action(fingerprint)
         actions[request.actionId] = record
         switch admit(requestId: request.actionId, sessionId: request.sessionId, sequence: request.sequence,
@@ -329,16 +332,15 @@ final class ExecutionSession {
         var settled = result
         if settlement.hasIssues {
             let hadEffect = settlement.dispatched || settled.effect == "applied" || settled.effect == "unknown"
-            settled.effect = hadEffect ? "unknown" : "not_applied"
+            if task.completedEffect { settled.effect = "applied" }
+            else { settled.effect = hadEffect ? "unknown" : "not_applied" }
             settled.failure = hadEffect ? "INJECTION_UNCONFIRMED" : "TARGET_FACT_UNAVAILABLE"
             settled.after = nil
         }
         record.result = settled
         let waiters = Array(record.waiters.values)
         record.waiters.removeAll()
-        active = nil
-        stopHandler = nil
-        state = state == "stopping" ? "stopped" : "idle"
+        releaseTask()
         lock.unlock()
         for waiter in waiters { waiter(settled) }
         return settled
@@ -378,10 +380,6 @@ final class ExecutionSession {
 
     func wasDispatched(_ task: Task) -> Bool {
         issueRegistry.wasDispatched(task.issueOwner)
-    }
-
-    func markDispatched(_ task: Task) -> Bool {
-        issueRegistry.markDispatched(task.issueOwner)
     }
 
     func activeHasIssue() -> Bool {
@@ -438,9 +436,7 @@ final class ExecutionSession {
             }
             settledPartial = partial || (settledStatus != "completed" && task.completedEffect)
         }
-        active = nil
-        stopHandler = nil
-        state = state == "stopping" ? "stopped" : "idle"
+        releaseTask()
         return NativeExecutionReply(requestId: requestId, sessionId: id, status: settledStatus,
             code: settledCode, partial: settledPartial ? true : nil)
     }
@@ -455,16 +451,28 @@ final class ExecutionSession {
             return response
         }
         let settlement = issueRegistry.settle(task.issueOwner)
-        active = nil
-        state = state == "stopping" ? "stopped" : "idle"
+        releaseTask()
         lock.unlock()
         guard let response else { return nil }
         return settlement.hasIssues ? response.withXCTestIssue() : response
     }
 
+    // Called under lock after the last SDK callback, or on an idle stop.
+    private func releaseTask() {
+        active = nil
+        stopHandler = nil
+        if state == "stopping" {
+            actions.removeAll()
+            state = "stopped"
+        } else {
+            state = "idle"
+        }
+    }
+
     func stop() -> NativeSessionStopResult {
         lock.lock()
-        state = active == nil ? "stopped" : "stopping"
+        state = "stopping"
+        if active == nil { releaseTask() }
         let result = NativeSessionStopResult(sessionId: id, state: state)
         let handler = stopHandler
         stopHandler = nil

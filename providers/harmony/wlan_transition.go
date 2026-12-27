@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/vilox-io/vilox-device/contracts"
@@ -74,10 +73,7 @@ func (p *Provider) finishWLANSave(ctx context.Context, d contracts.Device) error
 	if d.PreparationID == "" {
 		return nil
 	}
-	if err := p.PublishHarmonyForwards(ctx, d); err != nil {
-		return err
-	}
-	if err := p.publishEditorRoute(ctx, d); err != nil {
+	if err := p.publishPreparedRoutes(ctx, d); err != nil {
 		return err
 	}
 	hello, err := p.CurrentHello(ctx, d)
@@ -93,22 +89,18 @@ func (p *Provider) finishWLANSave(ctx context.Context, d contracts.Device) error
 	return nil
 }
 
-// hdcTCPTargetState reads the exact HDC state of one TCP target row. The
-// inventory is validated by the same parseHDCTargets contract the provider
-// relies on; the raw row is then interpreted without flattening Offline,
-// Ready, and Unknown into one failure code.
 func (p *Provider) hdcTCPTargetState(ctx context.Context, target string) (string, error) {
 	raw, err := providers.Run(ctx, providers.Command{Tool: p.Tool, Args: []string{"list", "targets", "-v"}, Timeout: 3 * time.Second})
 	if err != nil {
 		return "", err
 	}
-	if _, _, err = parseHDCTargets(raw); err != nil {
+	rows, err := parseHDCTargets(raw)
+	if err != nil {
 		return "", err
 	}
-	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-		fields := strings.Fields(line) // Already validated by parseHDCTargets.
-		if len(fields) >= 3 && fields[0] == target && fields[1] == "TCP" {
-			return fields[2], nil
+	for _, row := range rows {
+		if row.target == target && row.carrier == "network" {
+			return row.state, nil
 		}
 	}
 	return "", errors.New("HARMONY_WLAN_TRANSITION_NOT_OBSERVED")

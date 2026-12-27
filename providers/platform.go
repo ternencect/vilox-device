@@ -192,21 +192,8 @@ var ErrNativeExecutorRestartRequired = errors.New("NATIVE_EXECUTOR_RESTART_REQUI
 var ErrNativeExecutionStopped = errors.New("NATIVE_EXECUTION_STOPPED")
 
 func (p *PlatformProvider) ProbeControl(ctx context.Context, d contracts.Device) error {
-	verifySDK := p.Name == "android"
-	hello, err := p.hello(ctx, d, verifySDK)
-	if err != nil {
-		return err
-	}
-	if !verifySDK {
-		return nil
-	}
-	if err := ValidateHello(hello, d); err != nil {
-		return err
-	}
-	if hello.Session.SessionID != d.SessionID {
-		return errors.New("NATIVE_SESSION_CHANGED")
-	}
-	return nil
+	_, err := p.hello(ctx, d, p.Name == "android")
+	return err
 }
 
 // CurrentHello reads the retained prepared source. It never reconnects or opens
@@ -248,12 +235,27 @@ func (p *PlatformProvider) hello(ctx context.Context, d contracts.Device, verify
 	if p.Registry == nil {
 		return hello, errors.New("NATIVE_TRANSPORT_NOT_PREPARED")
 	}
-	agent, err := p.Registry.Get(d)
-	if err != nil {
+	var agent *Agent
+	if attempt := preparing(ctx, d.DeviceID); attempt != nil && d.PreparationID == attempt.preparationID {
+		agent = attempt.agent
+		if agent == nil {
+			return hello, ErrNativeBindingUnavailable
+		}
+	} else {
+		var err error
+		agent, err = p.Registry.Get(d)
+		if err != nil {
+			return hello, err
+		}
+	}
+	if err := agent.Call(ctx, "hello", contracts.NativeHelloRequest{DeviceID: d.DeviceID, VerifySDK: verifySDK}, &hello); err != nil {
 		return hello, err
 	}
-	if err = agent.Call(ctx, "hello", contracts.NativeHelloRequest{DeviceID: d.DeviceID, VerifySDK: verifySDK}, &hello); err != nil {
+	if err := ValidateHello(hello, d); err != nil {
 		return hello, err
+	}
+	if hello.Session.SessionID != d.SessionID {
+		return hello, errors.New("NATIVE_SESSION_CHANGED")
 	}
 	switch hello.Session.State {
 	case "restart_required":
@@ -300,7 +302,7 @@ func (p *PlatformProvider) qualifySDK(ctx context.Context, agent *Agent, d contr
 	if err := agent.Call(ctx, "hello", contracts.NativeHelloRequest{DeviceID: d.DeviceID, VerifySDK: true}, &qualified); err != nil {
 		return before, err
 	}
-	if ValidateHello(qualified, d) != nil || qualified.Session.State != "idle" {
+	if ValidateHello(qualified, d) != nil || qualified.Session.SessionID != before.Session.SessionID || qualified.Session.State != "idle" {
 		return before, errors.New("native SDK qualification returned an invalid session")
 	}
 	return qualified, nil

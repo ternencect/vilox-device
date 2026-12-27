@@ -4,7 +4,8 @@ import { LayoutBasis, NativeLayoutRead, NativePoint } from './UiTestBackend';
 
 interface LayoutNode { attributes: Record<string, string>; children: Array<LayoutNode>; }
 export interface LayoutIdentity { accessibilityId: string; windowId: string; hashcode: string; }
-export interface LayoutCapture { tree: Array<UINode>; nodes: Array<UINode>; identities: Array<LayoutIdentity>; accessibilityCounts: Record<string, number>; clipboardPoint?: NativePoint; occlusion: OcclusionCapture; }
+export interface ClipboardCandidate { point: NativePoint; windowId: string; }
+export interface LayoutCapture { tree: Array<UINode>; nodes: Array<UINode>; identities: Array<LayoutIdentity>; accessibilityCounts: Record<string, number>; clipboard?: ClipboardCandidate; occlusion: OcclusionCapture; }
 export interface LayoutSnapshot extends LayoutCapture { basis: LayoutBasis; }
 
 export interface OcclusionNode {
@@ -84,9 +85,10 @@ export function sameLayoutIdentity(first: LayoutIdentity, second: LayoutIdentity
 
 export function parseNativeLayoutRead(read: NativeLayoutRead, app: string, sequence: string, width: number, height: number,
   globalAccessibility: boolean, fields?: Array<string>, clipboardText?: string): LayoutSnapshot {
-  const capture = parseNativeLayout(read.text, app, sequence, width, height, globalAccessibility, fields, clipboardText);
+  const capture = parseNativeLayout(read.text, app, sequence, width, height, globalAccessibility, fields,
+    read.basis === LayoutBasis.Merged ? clipboardText : undefined);
   return { tree: capture.tree, nodes: capture.nodes, identities: capture.identities,
-    accessibilityCounts: capture.accessibilityCounts, basis: read.basis, clipboardPoint: capture.clipboardPoint,
+    accessibilityCounts: capture.accessibilityCounts, basis: read.basis, clipboard: capture.clipboard,
     occlusion: capture.occlusion };
 }
 
@@ -142,7 +144,12 @@ export function parseNativeLayout(text: string, app: string, sequence: string, w
     const keyboardWindows = root.children.filter((window: LayoutNode): boolean =>
       window.attributes.bundleName === 'com.huawei.hmos.inputmethod');
     if (keyboardWindows.length === 1) {
-      result.clipboardPoint = findClipboardPoint(keyboardWindows[0], clipboardText, width, height);
+      const keyboard = keyboardWindows[0];
+      const windowId = optionalStringAttribute(keyboard.attributes, 'hostWindowId');
+      if (/^[0-9]+$/.test(windowId)) {
+        const point = findClipboardPoint(keyboard, clipboardText, width, height);
+        if (point !== undefined) { result.clipboard = { point: point, windowId: windowId }; }
+      }
     }
   }
   if (result.tree.length === 0) { throw new Error('focused application missing from native layout'); }
@@ -302,26 +309,25 @@ export function analyzeOcclusion(capture: LayoutCapture, identity: LayoutIdentit
 
 function findClipboardPoint(window: LayoutNode, text: string, width: number, height: number): NativePoint | undefined {
   const points: Array<NativePoint> = [];
-  const visit = (node: LayoutNode, viewport?: Array<number>): void => {
+  const visit = (node: LayoutNode, viewport: Array<number>, insideRow: boolean): void => {
     const attributes = node.attributes;
-    const isClipboardRow = attributes.type === 'Row' &&
+    if (attributes.visible !== 'true' || attributes.enabled === 'false' ||
+        (attributes.hostWindowId && attributes.hostWindowId !== window.attributes.hostWindowId)) { return; }
+    const bounds = layoutBounds(attributes);
+    const left = Math.max(bounds[0], viewport[0]); const top = Math.max(bounds[1], viewport[1]);
+    const right = Math.min(bounds[2], viewport[2]); const bottom = Math.min(bounds[3], viewport[3]);
+    if (right <= left || bottom <= top) { return; }
+    const row = insideRow || (attributes.type === 'Row' &&
       node.children.some((child: LayoutNode): boolean => child.attributes.id === 'clipboardSimpleLeftIcon' && child.attributes.visible === 'true') &&
-      node.children.some((child: LayoutNode): boolean => child.attributes.id === 'clipboardSimpleCloseIcon' && child.attributes.visible === 'true');
-    if (viewport !== undefined || isClipboardRow) {
-      const bounds = layoutBounds(attributes);
-      const clip = viewport ?? [0, 0, width, height];
-      const left = Math.max(bounds[0], clip[0]); const top = Math.max(bounds[1], clip[1]);
-      const right = Math.min(bounds[2], clip[2]); const bottom = Math.min(bounds[3], clip[3]);
-      if (right <= left || bottom <= top) { return; }
-      viewport = [left, top, right, bottom];
-      if (attributes.type === 'Text' && attributes.text === text &&
-          attributes.visible === 'true' && attributes.enabled === 'true' && attributes.clickable === 'true') {
-        points.push({ x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2) });
-      }
+      node.children.some((child: LayoutNode): boolean => child.attributes.id === 'clipboardSimpleCloseIcon' && child.attributes.visible === 'true'));
+    if (row && attributes.type === 'Text' && attributes.text === text &&
+        attributes.enabled === 'true' && attributes.clickable === 'true') {
+      points.push({ x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2) });
     }
-    node.children.forEach((child: LayoutNode): void => visit(child, viewport));
+    const clip = [left, top, right, bottom];
+    node.children.forEach((child: LayoutNode): void => visit(child, clip, row));
   };
-  visit(window);
+  visit(window, [0, 0, width, height], false);
   return points.length === 1 ? points[0] : undefined;
 }
 

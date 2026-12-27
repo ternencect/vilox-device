@@ -212,208 +212,91 @@ func (e *evaluator) axisCandidates(anchor int, expression *expressionNode) ([]in
 	return candidates, nil
 }
 
-func relationMatch(match *matchSet, index int) truth {
-	if match == nil {
-		return selectorTrue
+// A relation can only return nodes in the current scope. The outside value
+// describes missing evidence, never a known node in another subtree.
+func (e *evaluator) addRelation(result *matchSet, candidates []int, matches matchSet, anchor truth, expression *expressionNode, complete bool) error {
+	index := expression.index
+	reverse := index < 0
+	if reverse {
+		index = -index - 1
 	}
-	return match.values[index]
-}
-
-func addRelationValue(result *matchSet, inDomain []bool, index int, value truth) {
-	if value == selectorFalse {
-		return
-	}
-	if index >= 0 && index < len(inDomain) && inDomain[index] {
-		result.values[index] = selectorOr(result.values[index], value)
-		return
-	}
-	result.outside = selectorOr(result.outside, value)
-}
-
-func (e *evaluator) selectRelationIndex(result *matchSet, inDomain []bool, candidates []int, match *matchSet, index int) {
-	if index < 0 {
-		allowed := []int{}
-		for _, candidate := range candidates {
-			value := relationMatch(match, candidate)
-			if value == selectorUnknown {
-				for _, possible := range candidates {
-					if relationMatch(match, possible) != selectorFalse {
-						addRelationValue(result, inDomain, possible, selectorUnknown)
-					}
-				}
-				return
-			}
-			if value == selectorTrue {
-				allowed = append(allowed, candidate)
-			}
+	// Count from the requested end. An unknown sibling can shift only the
+	// ranks after it, and only within this anchor's candidate group.
+	certain, possible := 0, 0
+	for offset := range candidates {
+		if err := e.tick(); err != nil {
+			return err
 		}
-		target := index + len(allowed)
-		if target >= 0 && target < len(allowed) {
-			addRelationValue(result, inDomain, allowed[target], selectorTrue)
+		if reverse {
+			offset = len(candidates) - 1 - offset
 		}
-		return
-	}
-	knownBefore, unknownBefore := 0, 0
-	for _, candidate := range candidates {
-		value := relationMatch(match, candidate)
+		candidate := candidates[offset]
+		value := matches.values[candidate]
 		if value == selectorFalse {
 			continue
 		}
-		low, high := knownBefore, knownBefore+unknownBefore
-		if index < low {
-			break
-		}
-		if index <= high {
-			selected := selectorUnknown
-			if value == selectorTrue && unknownBefore == 0 && index == knownBefore {
-				selected = selectorTrue
+		selected := selectorAnd(anchor, value)
+		if expression.hasIndex {
+			if certain > index {
+				break
 			}
-			addRelationValue(result, inDomain, candidate, selected)
+			if possible < index {
+				selected = selectorFalse
+			} else if !complete || certain != possible {
+				selected = selectorUnknown
+			}
+			possible++
+			if value == selectorTrue {
+				certain++
+			}
 		}
-		if value == selectorTrue {
-			knownBefore++
-		} else {
-			unknownBefore++
-		}
+		result.values[candidate] = selectorOr(result.values[candidate], selected)
 	}
+	return nil
 }
 
 func (e *evaluator) evaluateRelation(expression *expressionNode, domain []int, complete bool) (matchSet, error) {
 	result := e.blank()
-	anchors, err := e.evaluate(expression.locator, domain, complete)
+	if !complete {
+		result.outside = e.unavailable("HIERARCHY_SCOPE_INCOMPLETE")
+	}
+	anchorExpr, matchExpr := expression.locator, expression.match
+	anchorsIn := domain
+	if expression.kind == "child" {
+		// The enclosing row may itself be the parent of a scoped child.
+		anchorExpr, matchExpr = expression.parent, expression.locator
+		anchorsIn = e.allNodes()
+	}
+	anchors, err := e.evaluate(anchorExpr, anchorsIn, complete)
 	if err != nil {
 		return result, err
-	}
-	var match *matchSet
-	if expression.match != nil {
-		evaluated, err := e.evaluate(expression.match, e.allNodes(), complete)
-		if err != nil {
-			return result, err
-		}
-		match = &evaluated
 	}
 	result.outside = selectorOr(result.outside, anchors.outside)
-	if !complete {
-		result.outside = selectorOr(result.outside, e.unavailable("HIERARCHY_SCOPE_INCOMPLETE"))
-	}
-	inDomain := make([]bool, len(e.nodes))
-	for _, index := range domain {
-		inDomain[index] = true
-	}
-	for _, anchor := range domain {
-		anchorTruth := anchors.values[anchor]
-		if anchorTruth == selectorFalse {
-			continue
-		}
-		candidates, err := e.axisCandidates(anchor, expression)
+	var matches matchSet
+	if matchExpr != nil {
+		matches, err = e.evaluate(matchExpr, domain, complete)
 		if err != nil {
 			return result, err
 		}
-		if !expression.hasIndex {
-			for _, candidate := range candidates {
-				value := selectorAnd(anchorTruth, relationMatch(match, candidate))
-				addRelationValue(&result, inDomain, candidate, value)
-			}
+	} else {
+		matches = e.blank()
+		for _, index := range domain {
+			matches.values[index] = selectorTrue
+		}
+	}
+	for _, anchor := range anchorsIn {
+		if anchors.values[anchor] == selectorFalse {
 			continue
 		}
-		if anchorTruth == selectorUnknown {
-			for _, candidate := range candidates {
-				if relationMatch(match, candidate) != selectorFalse {
-					addRelationValue(&result, inDomain, candidate, selectorUnknown)
-				}
-			}
-			continue
-		}
-		e.selectRelationIndex(&result, inDomain, candidates, match, expression.index)
-	}
-	if expression.hasIndex && !complete {
-		for index := range result.values {
-			if result.values[index] == selectorTrue {
-				result.values[index] = selectorUnknown
-			}
-		}
-		if result.outside == selectorTrue {
-			result.outside = selectorUnknown
-		}
-	}
-	return result, nil
-}
-
-func (e *evaluator) evaluateChild(expression *expressionNode, domain []int, complete bool) (matchSet, error) {
-	result := e.blank()
-	all := e.allNodes()
-	parents, err := e.evaluate(expression.parent, all, complete)
-	if err != nil {
-		return result, err
-	}
-	locators, err := e.evaluate(expression.locator, all, complete)
-	if err != nil {
-		return result, err
-	}
-	inDomain := make([]bool, len(e.nodes))
-	for _, index := range domain {
-		inDomain[index] = true
-	}
-	if !complete {
-		e.unavailable("HIERARCHY_SCOPE_INCOMPLETE")
-	}
-
-	positions := make([]int, len(e.nodes))
-	groupSizes := map[int]int{}
-	if expression.hasIndex {
-		for _, child := range all {
-			if err := e.tick(); err != nil {
+		candidates := e.children[anchor]
+		if expression.kind != "child" {
+			candidates, err = e.axisCandidates(anchor, expression)
+			if err != nil {
 				return result, err
 			}
-			parent := e.parents[child]
-			if parent < 0 || locators.values[child] == selectorFalse || parents.values[parent] == selectorFalse {
-				positions[child] = -1
-				continue
-			}
-			positions[child] = groupSizes[parent]
-			groupSizes[parent]++
 		}
-	}
-
-	for _, child := range all {
-		if err := e.tick(); err != nil {
+		if err := e.addRelation(&result, candidates, matches, anchors.values[anchor], expression, complete); err != nil {
 			return result, err
-		}
-		parent := e.parents[child]
-		if parent < 0 {
-			continue
-		}
-		value := selectorAnd(parents.values[parent], locators.values[child])
-		if expression.hasIndex && value != selectorFalse {
-			if value == selectorUnknown || positions[child] < 0 {
-				value = selectorUnknown
-			} else {
-				target := expression.index
-				if target < 0 {
-					target += groupSizes[parent]
-				}
-				if target != positions[child] {
-					value = selectorFalse
-				}
-			}
-		}
-		if value == selectorFalse {
-			continue
-		}
-		if inDomain[child] {
-			result.values[child] = value
-		} else {
-			result.outside = selectorOr(result.outside, value)
-		}
-	}
-	if expression.hasIndex && !complete {
-		for index := range result.values {
-			if result.values[index] == selectorTrue {
-				result.values[index] = selectorUnknown
-			}
-		}
-		if result.outside == selectorTrue {
-			result.outside = selectorUnknown
 		}
 	}
 	return result, nil
@@ -540,18 +423,8 @@ func (e *evaluator) evaluate(expression *expressionNode, domain []int, complete 
 			}
 			result.values[index] = selectorAnd(children.values[index], ancestor)
 		}
-	case "ancestor", "sibling":
-		relation, err := e.evaluateRelation(expression, domain, complete)
-		if err != nil {
-			return result, err
-		}
-		result = relation
-	case "child":
-		relation, err := e.evaluateChild(expression, domain, complete)
-		if err != nil {
-			return result, err
-		}
-		result = relation
+	case "ancestor", "sibling", "child":
+		return e.evaluateRelation(expression, domain, complete)
 	case "filter":
 		base, err := e.evaluate(expression.locator, domain, complete)
 		if err != nil {

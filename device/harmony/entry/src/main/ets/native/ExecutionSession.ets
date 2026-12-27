@@ -15,6 +15,7 @@ export class ExecutionTask {
   effectUncertain: boolean = false;
   cleanupAttempted: boolean = false;
   completedEffects: number = 0;
+  cancelled?: () => boolean;
   deadline?: number;
   constructor(requestId?: string, sequence?: string) { this.requestId = requestId; this.sequence = sequence; }
 }
@@ -50,7 +51,7 @@ export class ExecutionSession {
   }
   beginRead(id: string): ExecutionTask { this.requireSession(id); return this.reserve(); }
   check(task: ExecutionTask): void {
-    if (task !== this.active || this.stopping) { throw new ExecutionStopped(); }
+    if (task !== this.active || this.stopping || task.cancelled?.()) { throw new ExecutionStopped(); }
     if (task.deadline !== undefined && systemDateTime.getUptime(systemDateTime.TimeType.STARTUP, false) >= task.deadline) {
       throw new ExecutionAdmissionFailure('TIMEOUT');
     }

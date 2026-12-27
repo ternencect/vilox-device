@@ -4,6 +4,7 @@
 Produces one directory containing:
     native/vilox-device.apk                   Android executor (unsigned release)
     native/scrcpy-server                      pinned third_party scrcpy server artifact
+    native/compliance/                        mobile inventory, notices and provenance
     native/harmony/entry-default-unsigned.hap  Harmony default HAP (macOS only)
     native/harmony/entry-ohosTest-unsigned.hap Harmony ohosTest HAP (macOS only)
     native/ios-simulator/...                  iOS simulator test products (macOS only)
@@ -20,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -39,7 +41,7 @@ IGNORED = shutil.ignore_patterns(
     '.swiftpm', 'source.tar.gz', 'local.properties', '.DS_Store',
     '__vilox_draft__.vilox.ts', '*.log', 'DerivedData', '*.xcuserstate')
 
-REQUIRED = ('native/vilox-device.apk', 'native/scrcpy-server',
+REQUIRED = ('native/vilox-device.apk', 'native/scrcpy-server', 'native/compliance/sbom.json',
             'templates/ios/Vilox.xcodeproj/project.pbxproj', 'web/vilox-harmony.zip')
 if sys.platform == 'darwin':
     REQUIRED += ('native/harmony/entry-default-unsigned.hap',
@@ -192,7 +194,7 @@ def build(output, gradle, scrcpy=None, without_ios_physical=False):
     except BaseException as error:
         write_json(output / 'build-error.json', {'errorType': type(error).__name__, 'installable': False})
         raise
-    check_complete(output)
+    check_files(output)
     source = read_manifest(ROOT)
     write_json(output / "device-runtime.json", source)
     print(json.dumps({'status': 'built', 'runtime': str(output)}))
@@ -213,13 +215,15 @@ def _build(output, work, gradle, scrcpy, without_ios_physical):
     android = work / 'device/android'
     android_environment = dict(os.environ)
     android_environment.setdefault('ANDROID_HOME', str(Path.home() / 'Android/sdk'))
-    android_command = [gradle, '-p', android, ':app:assembleRelease', '--no-daemon']
+    android_command = [gradle, '-p', android, '-I', ROOT / 'packaging/android-inventory.gradle',
+                       ':app:assembleRelease', ':app:viloxRuntimeInventory', '--no-daemon']
     with (output / 'android-build.log').open('wb') as log:
         run(android_command, env=android_environment, stdout=log, stderr=subprocess.STDOUT)
     release_apk = android / 'app/build/outputs/apk/release/app-release-unsigned.apk'
     if not release_apk.is_file():
         raise SystemExit('Android release build did not produce app-release-unsigned.apk')
     shutil.copy2(release_apk, native / 'vilox-device.apk')
+    write_mobile_inventory(work, native / 'compliance')
     expected_schema = digest(ROOT / 'contracts/generated/native-schema.json')
     with zipfile.ZipFile(native / 'vilox-device.apk') as archive:
         if hashlib.sha256(archive.read('assets/schema.json')).hexdigest() != expected_schema:
@@ -304,16 +308,57 @@ def _build(output, work, gradle, scrcpy, without_ios_physical):
             with (output / 'ios-physical-build.log').open('wb') as log:
                 run(physical_command, stdout=log, stderr=subprocess.STDOUT)
             copy_ios_products(ios_phys_derived, native / 'ios-physical', 'vilox-physical.xctestrun')
-    provenance = json.loads((ROOT / 'third_party/scrcpy/artifact.json').read_text())
-    if digest(scrcpy) != provenance['artifactSha256']:
-        raise SystemExit('Pinned scrcpy artifact hash differs')
     shutil.copy2(scrcpy, native / 'scrcpy-server')
 
 
-def check_complete(output):
+def write_mobile_inventory(work, output):
+    # Vilox loads runtime.py by path and has its own mobile_licenses module.
+    collector = runpy.run_path(str(ROOT / 'packaging/mobile_licenses.py'))
+    for name in ('LICENSE', 'NOTICE'):
+        shutil.copy2(ROOT / name, work / name)
+    components, missing = collector['collect_resolved'](work, output, ROOT / '.checks/license-source-cache')
+    write_json(output / 'sbom.json', {'components': components, 'unresolved': missing})
+    if missing:
+        raise SystemExit(f'Unresolved mobile dependencies: {output / "sbom.json"}')
+
+
+def check_files(output):
     for name in REQUIRED:
         if not (output / name).is_file():
             raise SystemExit('Required runtime payload missing: ' + name)
+    provenance = json.loads((ROOT / 'third_party/scrcpy/artifact.json').read_text())
+    if digest(output / 'native/scrcpy-server') != provenance['artifactSha256']:
+        raise SystemExit('Pinned scrcpy artifact hash differs')
+
+
+def check_complete(output):
+    """Validate a supplied Runtime before release or integration into Vilox."""
+    check_files(output)
+    check_mobile_inventory(output / 'native/compliance')
+
+
+def check_mobile_inventory(compliance):
+    inventory = json.loads((compliance / 'sbom.json').read_text())
+    kinds = {entry['kind'] for entry in inventory['components']}
+    if inventory['unresolved'] != [] or not {'maven-native-runtime', 'ohpm-native-runtime-graph'} <= kinds:
+        raise SystemExit('Incomplete mobile dependency inventory')
+    for entry in inventory['components']:
+        if entry['kind'] == 'maven-native-runtime':
+            declarations = entry.get('licenseDeclarations')
+            if not declarations or not all(item['name'].strip() for item in declarations):
+                raise SystemExit('Missing mobile license declaration: ' + entry['name'])
+        if entry['kind'] != 'ohpm-native-runtime-graph' and not entry.get('observedLicenseFiles'):
+            raise SystemExit('Missing mobile license text: ' + entry['name'])
+        if entry['kind'] in ('maven-native-runtime', 'ohpm-native-runtime-graph') and not entry.get('metadataProvenance'):
+            raise SystemExit('Missing mobile provenance: ' + entry['name'])
+        for group, folder in [('observedLicenseFiles', 'licenses'), ('metadataProvenance', 'provenance')]:
+            for document in entry.get(group, []):
+                identity = document['sha256']
+                if (not re.fullmatch('[0-9a-f]{64}', identity)
+                        or document['path'] != f'{folder}/{identity}'
+                        or not (compliance / document['path']).is_file()
+                        or digest(compliance / document['path']) != identity):
+                    raise SystemExit('Mobile dependency document differs: ' + document['name'])
 
 
 def main():

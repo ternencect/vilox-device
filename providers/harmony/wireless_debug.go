@@ -30,34 +30,26 @@ func (p *Provider) DiscoverWireless(ctx context.Context) (providers.WirelessDisc
 	if err != nil {
 		return providers.WirelessDiscovery{}, &providers.CodedCause{Code: "HARMONY_WIRELESS_DISCOVERY_INVALID", Cause: err}
 	}
-	if _, _, err = parseHDCTargets(raw); err != nil {
+	rows, err := parseHDCTargets(raw)
+	if err != nil {
 		return providers.WirelessDiscovery{}, &providers.CodedCause{Code: "HARMONY_WIRELESS_DISCOVERY_INVALID", Cause: err}
 	}
 	candidates := []contracts.WirelessCandidate{}
 	seen := map[string]int{}
-	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-		if line == "[Empty]" {
-			break
-		}
-		fields := strings.Fields(line) // Already validated by parseHDCTargets.
-		target, state := fields[0], fields[2]
-		transport := "unknown"
-		switch fields[1] {
-		case "USB":
-			transport = "usb"
-		case "TCP":
+	for _, row := range rows {
+		target, transport := row.target, row.carrier
+		if transport == "network" {
 			var local bool
 			target, local, err = hdcWirelessEndpoint(target)
 			if err != nil {
 				return providers.WirelessDiscovery{}, err
 			}
-			transport = "network"
 			if local {
 				transport = "local"
 			}
 		}
 		candidate := contracts.WirelessCandidate{Kind: "device", Name: "", Target: target, Transport: transport, ConnectionState: "unknown"}
-		switch state {
+		switch row.state {
 		case "Connected":
 			candidate.ConnectionState = "connected"
 		case "Unauthorized":
@@ -67,11 +59,9 @@ func (p *Provider) DiscoverWireless(ctx context.Context) (providers.WirelessDisc
 				continue
 			}
 			candidate.Kind = "connect_service"
-			if state == "Offline" {
+			if row.state == "Offline" {
 				candidate.ConnectionState = "disconnected"
 			}
-		default:
-			return providers.WirelessDiscovery{}, errors.New("HARMONY_WIRELESS_DISCOVERY_INVALID")
 		}
 		if index, exists := seen[target]; exists {
 			if candidate.ConnectionState == "connected" {

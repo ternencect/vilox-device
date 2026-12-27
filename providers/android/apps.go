@@ -31,7 +31,7 @@ func parseApps(raw []byte) ([]contracts.InstalledApp, error) {
 }
 
 func (p *Provider) Apps(ctx context.Context, d contracts.Device) (contracts.AppInventory, error) {
-	t, err := p.pinTransport(ctx, d)
+	t, err := p.transport(d)
 	if err != nil {
 		return contracts.AppInventory{}, err
 	}
@@ -47,38 +47,27 @@ func (p *Provider) Apps(ctx context.Context, d contracts.Device) (contracts.AppI
 }
 
 func (p *Provider) AppArtifactIdentity(ctx context.Context, d contracts.Device, file string) (string, error) {
-	aapt, err := androidTool("aapt2")
-	if err != nil {
-		return "", err
-	}
-	raw, err := providers.Run(ctx, providers.Command{Tool: aapt, Args: []string{"dump", "badging", file}})
-	if err != nil {
-		return "", err
-	}
-	matches := regexp.MustCompile(`(?m)^package: name='([^']+)'`).FindAllSubmatch(raw, -1)
-	if len(matches) != 1 || !packageID.MatchString(string(matches[0][1])) {
-		return "", errors.New("invalid APK package identity")
-	}
-	id := string(matches[0][1])
-	return id, nil
+	_, app, err := appBadging(ctx, file)
+	return app, err
 }
 
 func (p *Provider) ExecuteApp(ctx context.Context, d contracts.Device, r providers.AppRequest, commands providers.AppCommands) error {
 	if err := providers.ValidateAppRequest(r); err != nil {
 		return providers.RejectApp(err)
 	}
-	t, err := p.pinTransport(ctx, d)
+	t, err := p.transport(d)
 	if err != nil {
 		return providers.RejectApp(err)
 	}
-	user, err := p.currentUser(ctx, t)
+	if r.Action == "install" {
+		return p.installApp(ctx, d, r, t, commands, false)
+	}
+	id, user, err := p.userTransport(ctx, d, t, false)
 	if err != nil {
 		return providers.RejectApp(err)
 	}
 	var args []string
 	switch r.Action {
-	case "install":
-		return p.installApp(ctx, d, r, t, commands, user)
 	case "uninstall":
 		args = []string{"pm", "uninstall", "--user", user, r.AppID}
 	case "terminate":
@@ -86,8 +75,8 @@ func (p *Provider) ExecuteApp(ctx context.Context, d contracts.Device, r provide
 	case "open-url":
 		args = openURLArgs(user, r)
 	case "launch":
-		raw, err := t.shell(ctx, []string{"cmd", "package", "resolve-activity", "--brief", "--user", user,
-			"-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", r.AppID})
+		raw, err := providers.Run(ctx, shellCommand(t, id, []string{"cmd", "package", "resolve-activity", "--brief", "--user", user,
+			"-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", r.AppID}, 30*time.Second))
 		if err != nil {
 			return providers.RejectApp(err)
 		}
@@ -109,11 +98,7 @@ func (p *Provider) ExecuteApp(ctx context.Context, d contracts.Device, r provide
 		args = []string{"am", "start", "-W", "--user", user, "-a", "android.intent.action.MAIN",
 			"-c", "android.intent.category.LAUNCHER", "-f", "0x10200000", "-n", component}
 	}
-	id, err := t.currentID(ctx)
-	if err != nil {
-		return err
-	}
-	command := appShellCommand(t, id, args, 30*time.Second)
+	command := shellCommand(t, id, args, 30*time.Second)
 	raw, err := commands.Run(ctx, command)
 	if err != nil {
 		var platformErr *providers.CommandError
@@ -133,14 +118,6 @@ func (p *Provider) ExecuteApp(ctx context.Context, d contracts.Device, r provide
 
 func openURLArgs(user string, r providers.AppRequest) []string {
 	return []string{"am", "start", "-W", "--user", user, "-a", "android.intent.action.VIEW", "-d", r.URL, "-p", r.AppID}
-}
-
-func appShellCommand(t *lifecycleTransport, id string, args []string, timeout time.Duration) providers.Command {
-	words := make([]string, len(args))
-	for n, arg := range args {
-		words[n] = shellWord(arg)
-	}
-	return providers.Command{Tool: t.provider.Tool, Args: []string{"-t", id, "shell", strings.Join(words, " ")}, Timeout: timeout}
 }
 
 var openURLIntent = regexp.MustCompile(`^Intent \{ act=android\.intent\.action\.VIEW dat=([^[:space:]{}]+) pkg=([a-zA-Z0-9_.-]+) \}$`)

@@ -1,8 +1,7 @@
 """Observe resolved mobile artifacts, their POM inheritance and shipped notices.
 
-Same inventory contract as the Vilox packaging mobile collector. The device
-source root is this repository; callers supply the Vilox-side root for the
-pinned Gradle toolchain, the inventory init script and report outputs.
+Runtime builds use the graph resolved alongside assembleRelease. Standalone
+source inventories supply a root with the executor Gradle toolchain.
 """
 from pathlib import Path
 import shutil,hashlib,io,json,os,re,shlex,subprocess,tempfile,urllib.request,xml.etree.ElementTree as ET,zipfile
@@ -52,23 +51,37 @@ def collect(root,output,cache):
         for name in ["LICENSE","NOTICE"]:
             shutil.copy2(DEVICE/name,device/name)
         (device/".checks").mkdir()
-        return _inventory(root, output, cache, device)
+        errors = resolve_android(root, device)
+        return collect_resolved(device, output, cache, errors)
 
 
-def _inventory(root, output, cache, device):
-    components=[];missing=[]
-    def document(name,raw,kind='licenses'):
-        identity=sha(raw);target=output/kind/identity;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(raw)
-        return {'name':name,'sha256':identity,'path':kind+'/'+identity}
-    gradle=root/'.toolchains/gradle-8.13/bin/gradle'
-    if not gradle.is_file():return [],[{'name':'Android runtime graph','reason':'Pinned Gradle tool unavailable'}]
-    log=root/'.checks/android-runtime-inventory.log'
-    log.parent.mkdir(exist_ok=True,parents=True)
+def resolve_android(root, device):
+    gradle = root / '.toolchains/gradle-8.13/bin/gradle'
+    if not gradle.is_file():
+        return [{'name': 'Android runtime graph', 'reason': 'Pinned Gradle tool unavailable'}]
+    log = root / '.checks/android-runtime-inventory.log'
+    log.parent.mkdir(exist_ok=True, parents=True)
+    command = [gradle, '-p', device / 'device/android', '-I', DEVICE / 'packaging/android-inventory.gradle',
+               ':app:viloxRuntimeInventory', '--no-daemon']
     with log.open('wb') as out:
-        result=subprocess.run([str(gradle),'-p',str(device/'device/android'),'-I',str(DEVICE/'packaging/android-inventory.gradle'),':app:viloxRuntimeInventory','--no-daemon'],stdout=out,stderr=subprocess.STDOUT)
-    if result.returncode:return [],[{'name':'Android runtime graph','reason':'Resolved Gradle inventory task failed','log':str(log)}]
-    maven=Path.home()/'.gradle/caches/modules-2/files-2.1'
-    def pom_chain(group,name,version,seen=None):
+        result = subprocess.run(command, stdout=out, stderr=subprocess.STDOUT)
+    if result.returncode:
+        return [{'name': 'Android runtime graph', 'reason': 'Resolved Gradle inventory task failed', 'log': str(log)}]
+    return []
+
+
+def collect_resolved(device, output, cache, android_errors=()):
+    components = []
+    missing = list(android_errors)
+
+    def document(name, raw, kind='licenses'):
+        identity = sha(raw)
+        target = output / kind / identity
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+        return {'name': name, 'sha256': identity, 'path': kind + '/' + identity}
+
+    def pom_chain(maven, group, name, version, seen=None):
         seen=set() if seen is None else seen
         key=(group,name,version)
         if key in seen:raise ValueError('POM inheritance cycle')
@@ -80,7 +93,8 @@ def _inventory(root, output, cache, device):
         documents=[document(':'.join(key)+'.pom',raw,'provenance')]
         parent=tree.find('{*}parent')
         if not licenses and parent is not None:
-            licenses,inherited=pom_chain(*(parent.findtext('{*}'+x,'') for x in ['groupId','artifactId','version']),seen)
+            coordinates = [parent.findtext('{*}' + x, '') for x in ['groupId', 'artifactId', 'version']]
+            licenses, inherited = pom_chain(maven, *coordinates, seen)
             documents+=inherited
         return licenses,documents
     def notices(raw,prefix=''):
@@ -96,8 +110,12 @@ def _inventory(root, output, cache, device):
                 elif name=='classes.jar':found+=notices(archive.read(member),prefix+'classes.jar!/')
         return found
     observed={}
-    for module in ['app']:
-        for row in json.loads((device/f'.checks/android-runtime-{module}.json').read_text()):
+    if not android_errors:
+        module = 'app'
+        rows = json.loads((device/f'.checks/android-runtime-{module}.json').read_text())
+        if not rows:
+            missing.append({'name': 'Android runtime graph', 'reason': 'Empty release dependency graph'})
+        for row in rows:
             path=Path(row['file']);raw=path.read_bytes();identity=sha(raw)
             key=(row['group'],row['name'],row['version'],identity)
             if key in observed:observed[key]['consumers'].append('android:'+module);continue
@@ -105,12 +123,15 @@ def _inventory(root, output, cache, device):
             repo='https://dl.google.com/dl/android/maven2' if row['group'].startswith('androidx.') else 'https://repo.maven.apache.org/maven2'
             entry['sourceUrl']=repo+'/'+row['group'].replace('.','/')+'/'+row['name']+'/'+row['version']+'/'+path.name
             try:
-                declarations,provenance=pom_chain(row['group'],row['name'],row['version'])
+                maven = next(parent for parent in path.parents if parent.name == 'files-2.1')
+                declarations, provenance = pom_chain(maven, row['group'], row['name'], row['version'])
+                if not declarations or not all(item['name'].strip() for item in declarations):
+                    raise ValueError('Missing license declaration')
                 entry['licenseDeclarations']=declarations;entry['metadataProvenance']=provenance
                 entry['observedLicenseFiles']=notices(raw)
                 # POM declarations establish applicability; the actual complete
                 # terms are copied separately, never replaced by an SPDX label.
-                if declarations and all('apache' in d['name'].lower() and ('2.0' in d['name'] or 'version 2' in d['name'].lower()) for d in declarations):
+                if all('apache' in d['name'].lower() and ('2.0' in d['name'] or 'version 2' in d['name'].lower()) for d in declarations):
                     full=fetch_verified(APACHE_URL,APACHE_SHA,cache)
                     terms=document('Apache License 2.0 complete terms',full.read_bytes());terms['sourceUrl']=APACHE_URL
                     if terms['sha256'] not in {f['sha256'] for f in entry['observedLicenseFiles']}:entry['observedLicenseFiles'].append(terms)
@@ -152,7 +173,7 @@ def _inventory(root, output, cache, device):
                         if not source.is_relative_to(device.resolve()) or not source.is_file():raise ValueError('Native target source unavailable')
                         sources.append(source)
                 components.append({'name':name,'version':package['version'],'kind':'first-party-ohpm-native-binding' if native else 'first-party-ohpm-package',
-                    'declaredLicense':'Apache-2.0; source file notices apply','observedLicenseFiles':[document('repository '+p.name,p.read_bytes()) for p in [device/'LICENSE',device/'NOTICE']],
+                    'declaredLicense':'MIT Non-Commercial; source file notices apply','observedLicenseFiles':[document('repository '+p.name,p.read_bytes()) for p in [device/'LICENSE',device/'NOTICE']],
                     'sourceProvenance':{'ownership':'repository-source','sourcePath':folder.relative_to(device.resolve()).as_posix(),'sources':[source_record(p,device) for p in sources]}})
                 resolved+=local_ohpm(package_file,seen)
             except Exception as error:

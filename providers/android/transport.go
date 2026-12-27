@@ -3,11 +3,11 @@ package android
 import (
 	"context"
 	"errors"
-	"github.com/vilox-io/vilox-device/contracts"
-	"github.com/vilox-io/vilox-device/providers"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/vilox-io/vilox-device/contracts"
+	"github.com/vilox-io/vilox-device/providers"
 )
 
 // A network address can be reassigned to another phone between adb calls.
@@ -24,12 +24,19 @@ type lifecycleTransport struct {
 	identity string
 }
 
-func (p *Provider) pinLifecycleTransport(ctx context.Context, d contracts.Device) (*lifecycleTransport, error) {
-	return p.pinTransport(ctx, d)
+func (p *Provider) userTransport(ctx context.Context, d contracts.Device, t *lifecycleTransport, requirePrepared bool) (string, string, error) {
+	var expected string
+	if requirePrepared || d.PreparationID != "" || d.SessionID != "" {
+		user, err := p.preparedAndroidUser(ctx, d)
+		if err != nil {
+			return "", "", err
+		}
+		expected = user
+	}
+	return t.forUser(ctx, expected)
 }
 
-// Tool inputs belong to the prepared executor's user, even if the foreground
-// Android user changes. A current-user read cannot supply a missing binding.
+// A prepared operation must match both the executor user and the live user.
 func (p *Provider) preparedAndroidUser(ctx context.Context, d contracts.Device) (string, error) {
 	if d.Platform != "android" || d.DeviceID == "" || d.PreparationID == "" || d.SessionID == "" {
 		return "", errors.New("ANDROID_PREPARATION_USER_BINDING_REQUIRED")
@@ -38,28 +45,35 @@ func (p *Provider) preparedAndroidUser(ctx context.Context, d contracts.Device) 
 	if err != nil {
 		return "", err
 	}
+	if agent.ConfigurationPreparationID != d.PreparationID {
+		return "", errors.New("ANDROID_PREPARATION_USER_BINDING_REQUIRED")
+	}
 	user := agent.AndroidUserID
-	number, err := strconv.ParseUint(user, 10, 32)
-	if err != nil || strconv.FormatUint(number, 10) != user {
+	if !canonicalDecimal(user, 32, false) {
 		return "", errors.New("ANDROID_PREPARATION_USER_BINDING_REQUIRED")
 	}
 	return user, nil
 }
 
+// Listeners and native attachments can return before their first ADB
+// command. Check availability at attachment as well as at later dispatch.
 func (p *Provider) pinTransport(ctx context.Context, d contracts.Device) (*lifecycleTransport, error) {
-	return p.selectHardwareTransport(ctx, d)
+	t, err := p.transport(d)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := t.currentID(ctx); err != nil {
+		return nil, err
+	}
+	return t, nil
 }
 
-func (p *Provider) selectHardwareTransport(ctx context.Context, d contracts.Device) (*lifecycleTransport, error) {
+func (p *Provider) transport(d contracts.Device) (*lifecycleTransport, error) {
 	kind, err := identityKind(d.PlatformIdentityRef)
 	if err != nil || d.Platform != "android" || d.Kind != kind || d.DebugTarget == "" || strings.ContainsAny(d.DebugTarget, " \t\r\n") {
 		return nil, errors.New("ANDROID_LIFECYCLE_HARDWARE_BINDING_REQUIRED")
 	}
-	transport := &lifecycleTransport{provider: p, target: d.DebugTarget, identity: d.PlatformIdentityRef}
-	if _, err := transport.currentID(ctx); err != nil {
-		return nil, err
-	}
-	return transport, nil
+	return &lifecycleTransport{provider: p, target: d.DebugTarget, identity: d.PlatformIdentityRef}, nil
 }
 
 // currentID resolves the pinned target against the live inventory. Selection
@@ -70,7 +84,26 @@ func (t *lifecycleTransport) currentID(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return currentTransportID(string(raw), t.target)
+	id, err := currentTransportID(string(raw), t.target)
+	if err != nil {
+		return "", err
+	}
+	identity, _, err := t.provider.runtimeIdentity(ctx, "-t", id)
+	if err != nil {
+		return "", err
+	}
+	if identity != t.identity {
+		return "", errors.New("ANDROID_ADB_TRANSPORT_IDENTITY_MISMATCH")
+	}
+	return id, nil
+}
+
+func (p *Provider) runDevice(ctx context.Context, d contracts.Device, timeout time.Duration, args ...string) ([]byte, error) {
+	t, err := p.transport(d)
+	if err != nil {
+		return nil, err
+	}
+	return t.run(ctx, args, timeout)
 }
 
 func (t *lifecycleTransport) run(ctx context.Context, args []string, timeout time.Duration) ([]byte, error) {
@@ -81,10 +114,19 @@ func (t *lifecycleTransport) run(ctx context.Context, args []string, timeout tim
 	pinned := append([]string{"-t", id}, args...)
 	return providers.Run(ctx, providers.Command{Tool: t.provider.Tool, Args: pinned, Timeout: timeout})
 }
-func (t *lifecycleTransport) shell(ctx context.Context, args []string) ([]byte, error) {
+
+func shellCommand(t *lifecycleTransport, id string, args []string, timeout time.Duration) providers.Command {
 	words := make([]string, len(args))
-	for i, arg := range args {
-		words[i] = shellWord(arg)
+	for n, arg := range args {
+		words[n] = shellWord(arg)
 	}
-	return t.run(ctx, []string{"shell", strings.Join(words, " ")}, 30*time.Second)
+	return providers.Command{Tool: t.provider.Tool, Args: []string{"-t", id, "shell", strings.Join(words, " ")}, Timeout: timeout}
+}
+
+func (t *lifecycleTransport) shell(ctx context.Context, args []string) ([]byte, error) {
+	id, err := t.currentID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return providers.Run(ctx, shellCommand(t, id, args, 30*time.Second))
 }

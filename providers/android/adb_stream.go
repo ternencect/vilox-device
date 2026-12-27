@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"strconv"
@@ -64,9 +65,26 @@ func openNativeAgentOnTransport(endpoint string, u *url.URL, transport *lifecycl
 	if err != nil {
 		return nil, err
 	}
-	return providers.NewAgentWithDialer(endpoint, func(ctx context.Context, _, _ string) (net.Conn, error) {
+	agent, err := providers.NewAgentWithDialer(endpoint, func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return dialADBService(ctx, network, server, "host:transport:"+transport.target, "tcp:"+u.Port())
 	})
+	if err != nil {
+		return nil, err
+	}
+	agent.InputClient.Transport = androidRequests{agent.InputClient.Transport}
+	return agent, nil
+}
+
+// The Android runner watches Act for disconnects. Only internal Act requests
+// opt in to cancellation on a clean FIN. Keep the shared pool and write trace.
+type androidRequests struct{ http.RoundTripper }
+
+func (r androidRequests) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.URL.Path == "/v2/act" {
+		request = request.Clone(request.Context())
+		request.Header.Set("X-Vilox-Read-Lifetime", "connection")
+	}
+	return r.RoundTripper.RoundTrip(request)
 }
 
 // adbServerAddress follows the ADB client's configured server, not the phone's

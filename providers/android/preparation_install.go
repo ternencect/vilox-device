@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,34 +28,34 @@ func (p *Provider) preparationInstall(ctx context.Context, r contracts.Preparati
 	if info.Size() > 128<<20 {
 		return providers.PreparationResult{}, errors.New("ANDROID_EXECUTOR_APK_SIZE_LIMIT")
 	}
-	artifactVersion, err := androidAPKVersionCode(snapshot)
+	artifactVersion, err := androidAPKVersionCode(ctx, snapshot)
 	if err != nil {
 		return providers.PreparationResult{}, err
-	}
-	installed, err := androidInstalledVersionCode(ctx, transport, "dev.vilox.mobile")
-	if err != nil {
-		return providers.PreparationResult{}, err
-	}
-	if installed > artifactVersion {
-		return providers.PreparationResult{}, fmt.Errorf("ANDROID_EXECUTOR_NEWER: installed %d, requested %d; update the host", installed, artifactVersion)
-	}
-	expected, err := p.prepareSigning(ctx, r, snapshot, installed != artifactVersion)
-	if err != nil {
-		return providers.PreparationResult{}, err
-	}
-	if installed == artifactVersion {
-		return providers.PreparationResult{}, p.verifyInstalledSignature(ctx, transport, r, expected)
 	}
 	user := providers.BindingString(r, "androidUserId")
-	out, err := runInstallWithAutoAccept(ctx, transport, func() ([]byte, error) {
-		return transport.run(ctx, []string{"install", "-r", "--user", user, snapshot}, 2*time.Minute)
-	})
+	installed, present, err := androidInstalledVersionCode(ctx, transport, user, "dev.vilox.mobile")
+	if err != nil {
+		return providers.PreparationResult{}, err
+	}
+	if present && installed > artifactVersion {
+		return providers.PreparationResult{}, fmt.Errorf("ANDROID_EXECUTOR_NEWER: installed %d, requested %d; update the host", installed, artifactVersion)
+	}
+	matches := present && installed == artifactVersion
+	expected, err := p.prepareSigning(ctx, r, snapshot, !matches)
+	if err != nil {
+		return providers.PreparationResult{}, err
+	}
+	if matches {
+		return providers.PreparationResult{}, p.verifyInstalledSignature(ctx, transport, r, expected)
+	}
+	id, _, err := transport.forUser(ctx, user)
+	if err != nil {
+		return providers.PreparationResult{}, err
+	}
+	out, err := runInstall(ctx, transport, id, user, []string{"install", "-r", "--user", user, snapshot}, providers.Run)
 	if err != nil {
 		if androidSignatureConflict(installFailureText(err)) {
 			return providers.PreparationResult{}, androidSignatureMigrationError(r, errors.New(androidExecutorSignatureMismatch))
-		}
-		if blocked, detectErr := androidInstallAuthorizationBlocked(ctx, transport); detectErr == nil && blocked {
-			return providers.PreparationResult{}, errors.New("ANDROID_INSTALL_AUTHORIZATION_REQUIRED")
 		}
 		return providers.PreparationResult{}, err
 	}
@@ -62,19 +63,13 @@ func (p *Provider) preparationInstall(ctx context.Context, r contracts.Preparati
 		if androidSignatureConflict(string(out)) {
 			return providers.PreparationResult{}, androidSignatureMigrationError(r, errors.New(androidExecutorSignatureMismatch))
 		}
-		if strings.Contains(string(out), "INSTALL_FAILED_ABORTED") || strings.Contains(string(out), "User rejected permissions") {
-			return providers.PreparationResult{}, errors.New("ANDROID_INSTALL_AUTHORIZATION_REQUIRED")
-		}
-		if blocked, detectErr := androidInstallAuthorizationBlocked(ctx, transport); detectErr == nil && blocked {
-			return providers.PreparationResult{}, errors.New("ANDROID_INSTALL_AUTHORIZATION_REQUIRED")
-		}
 		return providers.PreparationResult{}, errors.New(strings.TrimSpace(string(out)))
 	}
-	after, err := androidInstalledVersionCode(ctx, transport, "dev.vilox.mobile")
+	after, present, err := androidInstalledVersionCode(ctx, transport, user, "dev.vilox.mobile")
 	if err != nil {
 		return providers.PreparationResult{}, err
 	}
-	if after != artifactVersion {
+	if !present || after != artifactVersion {
 		return providers.PreparationResult{}, fmt.Errorf("ANDROID_EXECUTOR_VERSION_MISMATCH installed versionCode %d after install, artifact versionCode %d", after, artifactVersion)
 	}
 	if err := p.verifyInstalledSignature(ctx, transport, r, expected); err != nil {
@@ -115,29 +110,19 @@ func installFailureText(err error) string {
 	return ""
 }
 
-// androidInstallAuthorizationBlocked recognizes the platform package
-// installer's own authorization surface. Vendor builds may require a manual
-// account or risk confirmation before adb installation can finish; Vilox must
-// report that ownership boundary instead of misreading it as a dead device.
-func androidInstallAuthorizationBlocked(ctx context.Context, transport *lifecycleTransport) (bool, error) {
-	out, err := transport.shell(ctx, []string{"dumpsys", "window"})
-	if err != nil {
-		return false, err
-	}
-	text := string(out)
-	return strings.Contains(text, "com.android.packageinstaller/com.android.packageinstaller.PackageInterceptActivity") ||
-		strings.Contains(text, "com.bbk.account/com.bbk.account.activity.AccountVerifyActivity"), nil
-}
-
-func androidAPKVersionCode(artifact string) (int64, error) {
+func androidAPKVersionCode(ctx context.Context, artifact string) (int64, error) {
 	tool, err := androidAAPT()
 	if err != nil {
 		return 0, err
 	}
-	out, err := providers.Run(context.Background(), providers.Command{Tool: tool, Args: []string{"dump", "badging", artifact}, Timeout: 30 * time.Second})
+	out, err := providers.Run(ctx, providers.Command{Tool: tool, Args: []string{"dump", "badging", artifact}, Timeout: 30 * time.Second})
 	if err != nil {
 		return 0, err
 	}
+	return apkVersionCode(out)
+}
+
+func apkVersionCode(out []byte) (int64, error) {
 	for line := range strings.Lines(string(out)) {
 		if !strings.HasPrefix(line, "package: ") {
 			continue
@@ -212,24 +197,61 @@ func compareVersions(left, right []int) int {
 	return len(left) - len(right)
 }
 
-func androidInstalledVersionCode(ctx context.Context, transport *lifecycleTransport, packageID string) (int64, error) {
-	out, err := transport.shell(ctx, []string{"dumpsys", "package", packageID})
+// The active package and this user's installation state must come from
+// the same package block. Dumps can also contain disabled system copies,
+// resolver entries and other users with the very same package name.
+func androidInstalledVersionCode(ctx context.Context, t *lifecycleTransport, user, app string) (int64, bool, error) {
+	id, _, err := t.forUser(ctx, user)
 	if err != nil {
-		// The package being absent is ordinary state, not a failure: the first
-		// preparation on any device takes this path.
-		if strings.Contains(string(out), "Unable to find package") {
-			return 0, nil
-		}
-		return 0, err
+		return 0, false, err
 	}
+	out, err := providers.Run(ctx, shellCommand(t, id, []string{"dumpsys", "package", app}, 30*time.Second))
+	if err != nil {
+		if strings.TrimSpace(installFailureText(err)) == "Unable to find package: "+app {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	active, found, installed := false, false, false
+	version := int64(-1)
 	for line := range strings.Lines(string(out)) {
-		if value, ok := strings.CutPrefix(strings.TrimSpace(line), "versionCode="); ok {
-			fields := strings.Fields(value)
-			if len(fields) == 0 {
+		text := strings.TrimSpace(line)
+		if text == "" {
+			continue
+		}
+		if !active {
+			active = text == "Packages:"
+			continue
+		}
+		if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
+			break
+		}
+		if strings.HasPrefix(text, "Package [") {
+			if found {
 				break
 			}
-			return strconv.ParseInt(fields[0], 10, 32)
+			found = strings.HasPrefix(text, "Package ["+app+"]")
+			continue
+		}
+		if !found {
+			continue
+		}
+		if code, ok := strings.CutPrefix(text, "versionCode="); ok {
+			field, _, _ := strings.Cut(code, " ")
+			version, err = strconv.ParseInt(field, 10, 64)
+			if err != nil {
+				return 0, false, err
+			}
+		}
+		if state, ok := strings.CutPrefix(text, "User "+user+":"); ok {
+			installed = slices.Contains(strings.Fields(state), "installed=true")
 		}
 	}
-	return 0, nil
+	if !installed {
+		return 0, false, nil
+	}
+	if version < 0 {
+		return 0, false, errors.New("ANDROID_INSTALLED_VERSION_MISSING")
+	}
+	return version, true, nil
 }

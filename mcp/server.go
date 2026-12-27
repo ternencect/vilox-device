@@ -1,14 +1,17 @@
 // Package mcp implements a newline-delimited JSON-RPC MCP server over a
 // stdio-style stream. All protocol output goes to out; nothing else may
-// write there. Requests are dispatched serially in read order.
+// write there. Tool calls are dispatched serially in read order.
 package mcp
 
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"sync"
 )
 
 // Handler runs a single tool call. name is the MCP tool name and args is the
@@ -29,7 +32,9 @@ var Version = "dev"
 // Serve runs the MCP loop until in reaches EOF, the stream fails, or ctx is
 // done. tools is returned verbatim from tools/list; call handles tools/call.
 // If in is an io.Closer it is closed when ctx is done so a blocked read ends.
-func Serve(ctx context.Context, in io.Reader, out io.Writer, tools []map[string]any, call Handler) error {
+func Serve(parent context.Context, in io.Reader, out io.Writer, tools []map[string]any, call Handler) (err error) {
+	ctx, cancel := context.WithCancel(parent)
+	s := &server{encoder: json.NewEncoder(out), tools: tools, call: call, cancel: cancel, pending: make(map[string]*list.Element)}
 	readStopped := make(chan struct{})
 	stopRead := context.AfterFunc(ctx, func() {
 		defer close(readStopped)
@@ -42,14 +47,24 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, tools []map[string]
 			<-readStopped
 		}
 	}()
-	s := &server{encoder: json.NewEncoder(out), tools: tools, call: call}
+	// The host closes its sessions as soon as Serve returns. Stop the
+	// active call and drain queued cancellations before handing them back.
+	defer func() {
+		cancel()
+		s.worker.Wait()
+		if s.writeErr != nil {
+			err = s.writeErr
+		} else if parent.Err() != nil {
+			err = parent.Err()
+		}
+	}()
 	reader := bufio.NewReaderSize(in, 64<<10)
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		line, oversized, readErr := readLine(reader)
 		if readErr != nil && readErr != io.EOF {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
 			return readErr
 		}
 		if len(line) == 0 && !oversized && readErr == io.EOF {
@@ -68,6 +83,22 @@ type server struct {
 	encoder *json.Encoder
 	tools   []map[string]any
 	call    Handler
+	cancel  context.CancelFunc
+
+	outputMu sync.Mutex
+	writeErr error
+
+	mu      sync.Mutex
+	queue   list.List
+	pending map[string]*list.Element
+	running bool
+	worker  sync.WaitGroup
+}
+
+type toolCall struct {
+	request request
+	key     string
+	cancel  context.CancelFunc
 }
 
 type request struct {
@@ -115,14 +146,82 @@ func (s *server) serveOne(ctx context.Context, line []byte, oversized bool) erro
 		return s.writeError(json.RawMessage("null"), -32600, "Invalid Request")
 	}
 	if len(req.ID) == 0 {
-		// Notifications get no response. Calls are serial, so a
-		// notifications/cancelled can never arrive while a call is in flight.
+		if req.Method == "notifications/cancelled" {
+			raw, _ := json.Marshal(req.Params["requestId"])
+			return s.cancelCall(requestID(raw))
+		}
 		return nil
 	}
-	if !validID(req.ID) {
+	key := requestID(req.ID)
+	if key == "" {
 		return s.writeError(json.RawMessage("null"), -32600, "Invalid Request ID")
 	}
-	result, rpcErr := s.handle(ctx, req)
+	s.mu.Lock()
+	if s.pending[key] != nil {
+		s.mu.Unlock()
+		return s.writeError(req.ID, -32600, "Request ID is already in flight")
+	}
+	if req.Method != "tools/call" {
+		s.mu.Unlock()
+		result, rpcErr := s.handle(ctx, req)
+		return s.respond(req, result, rpcErr)
+	}
+	s.pending[key] = s.queue.PushBack(&toolCall{request: req, key: key})
+	if !s.running {
+		s.running = true
+		s.worker.Add(1)
+		go s.runCalls(ctx)
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+// Only this worker invokes the host. The reader stays available for
+// notifications, including cancellation of a call still waiting in the FIFO.
+func (s *server) runCalls(ctx context.Context) {
+	defer s.worker.Done()
+	s.mu.Lock()
+	for s.queue.Len() > 0 {
+		front := s.queue.Front()
+		call := front.Value.(*toolCall)
+		requestCtx, cancel := context.WithCancel(ctx)
+		call.cancel = cancel
+		s.mu.Unlock()
+
+		result, rpcErr := s.handle(requestCtx, call.request)
+		cancel()
+
+		s.mu.Lock()
+		delete(s.pending, call.key)
+		s.queue.Remove(front)
+		s.mu.Unlock()
+		_ = s.respond(call.request, result, rpcErr)
+		s.mu.Lock()
+	}
+	s.running = false
+	s.mu.Unlock()
+}
+
+func (s *server) cancelCall(key string) error {
+	s.mu.Lock()
+	element := s.pending[key]
+	if element == nil {
+		s.mu.Unlock()
+		return nil
+	}
+	call := element.Value.(*toolCall)
+	if call.cancel != nil {
+		call.cancel()
+		s.mu.Unlock()
+		return nil
+	}
+	s.queue.Remove(element)
+	delete(s.pending, key)
+	s.mu.Unlock()
+	return s.writeError(call.request.ID, -32800, "Request cancelled")
+}
+
+func (s *server) respond(req request, result any, rpcErr map[string]any) error {
 	response := map[string]any{"jsonrpc": "2.0", "id": req.ID}
 	if rpcErr != nil {
 		response["error"] = rpcErr
@@ -132,18 +231,20 @@ func (s *server) serveOne(ctx context.Context, line []byte, oversized bool) erro
 	return s.write(response)
 }
 
-func validID(raw json.RawMessage) bool {
+func requestID(raw json.RawMessage) string {
 	var id any
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	if decoder.Decode(&id) != nil {
-		return false
+		return ""
 	}
-	switch id.(type) {
-	case string, json.Number:
-		return true
+	switch value := id.(type) {
+	case string:
+		return "string:" + value
+	case json.Number:
+		return "number:" + value.String()
 	default:
-		return false
+		return ""
 	}
 }
 
@@ -152,12 +253,20 @@ func (s *server) writeError(id json.RawMessage, code int, message string) error 
 }
 
 func (s *server) write(response map[string]any) error {
-	return s.encoder.Encode(response)
+	s.outputMu.Lock()
+	defer s.outputMu.Unlock()
+	if s.writeErr == nil {
+		s.writeErr = s.encoder.Encode(response)
+		if s.writeErr != nil {
+			s.cancel()
+		}
+	}
+	return s.writeErr
 }
 
 func (s *server) handle(ctx context.Context, req request) (any, map[string]any) {
 	if err := ctx.Err(); err != nil {
-		return nil, map[string]any{"code": -32000, "message": err.Error()}
+		return nil, map[string]any{"code": -32800, "message": "Request cancelled"}
 	}
 	switch req.Method {
 	case "initialize":
@@ -183,10 +292,14 @@ func (s *server) handle(ctx context.Context, req request) (any, map[string]any) 
 			args = map[string]any{}
 		}
 		value, err := s.call(ctx, name, args)
-		if err != nil && ctx.Err() != nil {
-			return nil, map[string]any{"code": -32800, "message": "Request cancelled"}
-		}
 		if err != nil {
+			if ctx.Err() != nil {
+				cancelled := map[string]any{"code": -32800, "message": "Request cancelled"}
+				if data := outcomeData(err); data != nil {
+					cancelled["data"] = data
+				}
+				return nil, cancelled
+			}
 			return toolError(err), nil
 		}
 		result, marshalErr := toolResult(value)
@@ -242,9 +355,17 @@ func toolResult(value any) (map[string]any, error) {
 	return result, nil
 }
 
+func outcomeData(err error) any {
+	var failure interface{ OutcomeData() any }
+	if errors.As(err, &failure) {
+		return failure.OutcomeData()
+	}
+	return nil
+}
+
 func toolError(err error) map[string]any {
-	if failure, ok := err.(interface{ OutcomeData() any }); ok {
-		return map[string]any{"isError": true, "structuredContent": failure.OutcomeData(), "content": []any{map[string]any{"type": "text", "text": err.Error()}}}
+	if data := outcomeData(err); data != nil {
+		return map[string]any{"isError": true, "structuredContent": data, "content": []any{map[string]any{"type": "text", "text": err.Error()}}}
 	}
 	return map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": err.Error()}}}
 }

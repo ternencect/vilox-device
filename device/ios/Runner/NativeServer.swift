@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Network
 import XCTest
 import UIKit
@@ -450,18 +451,20 @@ final class NativeServer {
         try execute(connection, request: request)
       case "/v2/act":
         try validator.validate("NativeActRequest", request.params)
-        let action = try JSONDecoder().decode(NativeActRequest.self, from: jsonBytes(request.params))
-        let fingerprint = try jsonBytes(request.params)
+        let payload = try jsonBytes(request.params)
+        let action = try JSONDecoder().decode(NativeActRequest.self, from: payload)
+        let fingerprint = SHA256.hash(data: payload)
+        let traceId = request.traceId
         let started = DispatchTime.now().uptimeNanoseconds
-        if !request.traceId.isEmpty { NSLog("Vilox execution_timing requestId=%@ stage=native.enqueued", request.traceId) }
+        if !traceId.isEmpty { NSLog("Vilox execution_timing requestId=%@ stage=native.enqueued", traceId) }
         runtimeLock.lock()
         let current = runtime
         runtimeLock.unlock()
         DispatchQueue.main.async {
           let dequeued = DispatchTime.now().uptimeNanoseconds
-          if !request.traceId.isEmpty { NSLog("Vilox execution_timing requestId=%@ stage=native.queue duration_ns=%llu", request.traceId, dequeued - started) }
-          let task = current.session.beginAct(action, fingerprint: fingerprint, trace: request.traceId) { result in
-            if !request.traceId.isEmpty { NSLog("Vilox execution_timing requestId=%@ stage=native.act duration_ns=%llu", request.traceId, DispatchTime.now().uptimeNanoseconds - dequeued) }
+          if !traceId.isEmpty { NSLog("Vilox execution_timing requestId=%@ stage=native.queue duration_ns=%llu", traceId, dequeued - started) }
+          let task = current.session.beginAct(action, fingerprint: fingerprint, trace: traceId) { result in
+            if !traceId.isEmpty { NSLog("Vilox execution_timing requestId=%@ stage=native.act duration_ns=%llu", traceId, DispatchTime.now().uptimeNanoseconds - dequeued) }
             do { self.respond(connection, value: try self.object(result)) }
             catch { connection.connection.cancel() }
           }
@@ -709,13 +712,19 @@ final class NativeServer {
 }
 
 private final class MJPEGClient {
+  private struct Frame {
+    let jpeg: Data
+    let inputWidth: Int
+    let inputHeight: Int
+  }
+
   private static let queue = DispatchQueue(label: "dev.vilox.mobile.mjpeg.client")
   private let connection: NWConnection
   fileprivate let interval: TimeInterval
   private let maxSide: Int
   private var ready = false
   private var sending = false
-  private var pending: Data?
+  private var pending: Frame?
   private var next = DispatchTime.now()
 
   init(_ connection: NWConnection, fps: Int, maxSide: Int) {
@@ -745,15 +754,8 @@ private final class MJPEGClient {
     return true
   }
 
-  func enqueue(_ jpeg: Data) {
-    Self.queue.async {
-      self.pending = jpeg
-      self.pump()
-    }
-  }
-
-  func scaledJPEG(_ image: UIImage) -> Data? {
-    guard let cg = image.cgImage, cg.width > 0, cg.height > 0 else { return nil }
+  func enqueue(_ image: UIImage) {
+    guard let cg = image.cgImage, cg.width > 0, cg.height > 0 else { return }
     let longest = max(cg.width, cg.height)
     let scale = min(1, Double(maxSide) / Double(longest))
     let width = max(1, Int((Double(cg.width) * scale).rounded()))
@@ -763,7 +765,12 @@ private final class MJPEGClient {
     format.opaque = true
     let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format)
     let scaled = renderer.image { _ in image.draw(in: CGRect(x: 0, y: 0, width: width, height: height)) }
-    return scaled.jpegData(compressionQuality: 0.65)
+    guard let jpeg = scaled.jpegData(compressionQuality: 0.65) else { return }
+    let frame = Frame(jpeg: jpeg, inputWidth: cg.width, inputHeight: cg.height)
+    Self.queue.async {
+      self.pending = frame
+      self.pump()
+    }
   }
 
   func close() {
@@ -777,8 +784,10 @@ private final class MJPEGClient {
     guard ready, !sending, let pending else { return }
     self.pending = nil
     sending = true
-    var frame = Data("--vilox\r\nContent-Type: image/jpeg\r\nContent-Length: \(pending.count)\r\n\r\n".utf8)
-    frame.append(pending)
+    let header = "--vilox\r\nContent-Type: image/jpeg\r\nContent-Length: \(pending.jpeg.count)\r\n"
+      + "X-Vilox-Input-Width: \(pending.inputWidth)\r\nX-Vilox-Input-Height: \(pending.inputHeight)\r\n\r\n"
+    var frame = Data(header.utf8)
+    frame.append(pending.jpeg)
     frame.append(Data("\r\n".utf8))
     connection.send(content: frame, completion: .contentProcessed { [weak self] error in
       guard let self else { return }
@@ -869,7 +878,7 @@ private final class MJPEGStreamer {
     if !settlement.hasIssues, let screenshot {
       let image = screenshot.image
       for client in clients.values where client.due(started) {
-        if let jpeg = client.scaledJPEG(image) { client.enqueue(jpeg) }
+        client.enqueue(image)
       }
     }
     queue.asyncAfter(deadline: started + interval) { [weak self] in self?.capture(token) }

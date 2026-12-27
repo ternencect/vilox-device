@@ -8,7 +8,6 @@ import { UiTestBackend } from '../../../main/ets/native/UiTestBackend';
 import { EditorLayoutReader } from '../../../main/ets/native/EditorLayout';
 import { NativeUiTest } from '../../../main/ets/native/NativeUiTest';
 import { Bootstrap } from '../../../main/ets/native/Connection';
-import { runtimeBootIdentity } from '../../../main/ets/native/RuntimeBoot';
 
 function sdkCode(error: Error): string {
   const code = (error as BusinessError).code;
@@ -70,18 +69,6 @@ export default class ViloxTestRunner implements TestRunner {
       if (typeof preparation !== 'string' || !/^prepare_[a-f0-9]{32}$/.test(preparation)) { throw new Error('preparation identity required'); }
       if (args.parameters['-m'] !== 'entry_test') { throw new Error('explicit test module required'); }
       const action = args.parameters['-s vilox_action'];
-      if (action === 'probe_boot') {
-        // One-shot kernel boot observation. The public deviceInfo.bootCount is
-        // maintained by system startup and readable by any application. This
-        // process never starts UiTest, never executes an input and never opens
-        // a control connection; it reports the fact and exits immediately.
-        const identity = runtimeBootIdentity();
-        if (identity === undefined) { throw new Error('boot count unavailable'); }
-        output.write('VILOX_BOOT_PROBE ' + preparation + ' ' + identity);
-        await output.drain();
-        await delegator.finishTest('VILOX_PROBE_DONE ' + preparation + ' ' + output.summary(), 0);
-        return;
-      }
       if (action !== 'serve') { throw new Error('explicit test action required'); }
       const report = (value: string): void => {
         stage = value;

@@ -97,27 +97,17 @@ internal class NativeCapture(private val ui: UiAutomation, private val session: 
     internal inner class ActFrame internal constructor(
         val app: String, val width: Int, val height: Int, val windowId: Int,
         val windows: List<CaptureWindow>, val nodes: JSONArray,
-        val targets: Map<String, AccessibilityNodeInfo>, presentationProbe: (() -> Long?)?, val generation: Long,
+        val targets: Map<String, AccessibilityNodeInfo>, val presentation: Long?, val generation: Long,
         val captureSeq: String, val invalidatedReads: Long, val rotation: Int?,
     ) : java.io.Closeable {
         // Frame windows and viewport are frozen; path points share this captured union.
         private val touchGeometry by lazy(LazyThreadSafetyMode.NONE) { TouchGeometry(windowId, windows, width, height) }
-        // Frame statistics answer the coordinate-path question "has the window
-        // presented anything new between these two samples". Selector targets
-        // are admitted by identity and facts instead, so the query stays
-        // on-demand: most samples never need it.
-        val presentation: Long? by lazy(LazyThreadSafetyMode.NONE) { presentationProbe?.invoke() }
         override fun close() = releaseTargets(targets)
         fun geometry() = touchGeometry
     }
 
-    /** A completed native presentation timestamp is independent of AX cache equality.
-     *  The query is deferred until a consumer actually compares presentations:
-     *  evaluating it during sampling would add a frame-stats round trip to
-     *  every pointer sample even though selector targets never consume it.
-     *  Missing statistics or a window with no completed frame stay null: a
-     *  coordinate point has no identity, so its admission never treats absent
-     *  presentation evidence as proof that nothing redrew. */
+    // Only explicit points need frame statistics. Sample now so the two
+    // timestamps refer to distinct observations, even in diagnostics.
     private fun presented(windowId: Int): Long? {
         val stats = ui.getWindowContentFrameStats(windowId) ?: return null
         var latestCompleted = 0L
@@ -130,7 +120,7 @@ internal class NativeCapture(private val ui: UiAutomation, private val session: 
         return latestCompleted.takeIf { it > 0 }
     }
 
-    fun actFrame(deadline: Long, pointer: Boolean, current: () -> Unit): ActFrame {
+    fun actFrame(deadline: Long, pointer: Boolean, needsPresentation: Boolean, current: () -> Unit): ActFrame {
         current()
         val capture = seq.incrementAndGet().toString()
         var invalidatedReads = 0L
@@ -168,12 +158,12 @@ internal class NativeCapture(private val ui: UiAutomation, private val session: 
             }
             var retained = false
             try {
-                val presentationProbe = if (pointer) ({ presented(source.fingerprint.activeWindowId) }) else null
+                val presentation = if (needsPresentation) presented(source.fingerprint.activeWindowId) else null
                 current()
                 if (size != displaySize() || rotation != displayRotation?.invoke()) { invalidated("display-changed"); continue }
                 clipTree(source.nodes, size.x, size.y)
                 return ActFrame(source.fingerprint.app, size.x, size.y, source.fingerprint.activeWindowId,
-                    source.fingerprint.windows, source.nodes, source.targets, presentationProbe,
+                    source.fingerprint.windows, source.nodes, source.targets, presentation,
                     source.fingerprint.eventGeneration, capture, invalidatedReads, rotation).also { retained = true; completed = true }
             } finally { if (!retained) releaseTargets(source.targets) }
         } } finally {
@@ -473,11 +463,8 @@ internal class NativeCapture(private val ui: UiAutomation, private val session: 
                 .put("rootWindowId", rootWindow ?: JSONObject.NULL).put("visitedNodeCount", budget.nodes)
                 .put("childLookupCount", budget.childCount).put("childLookupNs", budget.childNs).put("childLookupMaxNs", budget.childMaxNs)
                 .put("childLookupBins", childLookupBins(budget.childBins))
-                // Both matrices are actual SDK queries. Equality includes the
-                // complete routing, hierarchy and focus facts above.
                 .put("windowsMeasuredAtNs", windowsMeasuredAtNs ?: JSONObject.NULL)
                 .put("observedWindows", observedWindows?.let(::windowFacts) ?: JSONObject.NULL)
-                .put("rootIdentityRevalidated", outcome == "completed")
                 // Latest hints may be newer than the event captured by this read.
                 .put("latestEventType", latest.type).put("latestEventWindow", latest.windowId)
                 .put("latestContentChanges", latest.contentChanges).put("latestEventTimeMs", latest.timeMs).toString())
@@ -693,7 +680,59 @@ internal class NativeCapture(private val ui: UiAutomation, private val session: 
 
     private fun frame(command: JSONObject): Frame = NativePreflight.stage(NativePreflight.Code.CAPTURE_FRAME_INVALID) {
         val given = command.optJSONObject("observation") ?: error("observation required")
-        synchronized(frames) { frames[given.getString("captureSeq")] } ?: error("capture expired")
+        val source = synchronized(frames) { frames[given.getString("captureSeq")] } ?: error("capture expired")
+        require(source.sessionId == session.id && given.getString("sessionId") == source.sessionId)
+        require(given.getString("appContext") == source.app)
+        val size = given.getJSONObject("viewport").getJSONArray("physicalSize")
+        require(size.length() == 2 && size.getInt(0) == source.width && size.getInt(1) == source.height)
+        source
+    }
+
+    // Read the focused root and touch routing together, once at admission.
+    // Matching a package on a background window cannot authorize a contact.
+    @Suppress("DEPRECATION")
+    fun checkInputWindow(app: String, windowId: Int, geometry: TouchGeometry?, current: () -> Unit) {
+        current()
+        if (Build.VERSION.SDK_INT >= 34) ui.clearCache()
+        val (live, owner) = readWindows { windows ->
+            val focused = windows.singleOrNull { it.isFocused && (Build.VERSION.SDK_INT < 30 || it.displayId == 0) }
+            val root = focused?.takeIf { it.id == windowId }?.root
+            try {
+                if (root != null && root.refresh() && root.windowId == windowId) root.packageName?.toString() else null
+            } finally { root?.recycle() }
+        }
+        current()
+        if (owner != app) throw NativeActAbort("APP_NOT_FOREGROUND")
+        if (geometry != null && !geometry.sameRouting(live)) throw NativeActAbort("TARGET_COVERED")
+    }
+
+    fun checkBoundInput(command: JSONObject, current: () -> Unit) {
+        val source = frame(command)
+        val params = command.getJSONObject("params")
+        val pointer = command.getString("operation") != "type"
+        val selector = params.optJSONObject("selector")
+        if (selector != null) {
+            val old = select(source.nodes, selector).single()
+            val node = source.targets[old.getString("nodeId")] ?: throw NativeActAbort("TARGET_NOT_FOUND")
+            if (!node.refresh() || node.windowId != source.windowId || node.packageName?.toString() != source.app)
+                throw NativeActAbort("TARGET_NOT_STABLE")
+            val guard = command.getJSONObject("targetGuard")
+            val fields = when (guard.getString("kind")) {
+                "snapshot" -> NativeNodeFacts.targetFields
+                "selector" -> {
+                    val requested = guard.getJSONArray("fields")
+                    buildList {
+                        addAll(listOf("id", "class", "package", "enabled", "visible", "editable", "inputProtection"))
+                        if (pointer) add("bounds")
+                        for (index in 0 until requested.length()) add(requested.getString(index))
+                    }
+                }
+                else -> throw NativeActAbort("TARGET_FACT_UNAVAILABLE")
+            }
+            val live = temporaryTree(node, source.width, source.height, "input", source.targets.values, descendants = false)
+            NativeNodeFacts.checkTarget(old, live.getJSONObject(0), fields)
+        }
+        checkInputWindow(source.app, source.windowId, if (pointer) touchGeometry(source) else null, current)
     }
 
     fun validate(command: JSONObject, current: () -> Unit) {
